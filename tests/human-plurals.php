@@ -13,7 +13,12 @@ final class GP_Locales {
             public $slug;
             public $nplurals;
             public function __construct( $slug ) { $this->slug = $slug; $this->nplurals = 'ar' === $slug ? 6 : 3; }
-            public function numbers_for_index( $i ) { return [ [ 1, 21, 31 ], [ 2, 3, 4 ], [ 0, 5, 6 ] ][ $i ] ?? [ 7 ]; }
+            public function numbers_for_index( $i ) {
+                if ( 'ar' === $this->slug ) {
+                    return [ [ 0 ], [ 1 ], [ 2 ], [ 3, 4, 5 ], [ 11, 12, 13 ], [ 100, 101, 102 ] ][ $i ];
+                }
+                return [ [ 1, 21, 31 ], [ 2, 3, 4 ], [ 0, 5, 6 ] ][ $i ] ?? [ 7 ];
+            }
         };
     }
 }
@@ -101,6 +106,20 @@ Policy::import_entry( $original, $arabic, $six );
 $row = GP::$translation->find_one( [ 'status' => 'current' ] );
 check( 'other' === $row->translation_5 && '0' === $row->translation_0, 'six-form import and literal zero supported' );
 check( ! Policy::complete( [ 'translation_0' => 'one', 'translation_1' => 'two' ], 3 ), 'two forms cannot satisfy a three-form locale' );
+
+// Arabic forms for exactly n=0, 1 and 2 may spell the number out (real domain-seller suggestion).
+$validate = new ReflectionMethod( $generator, 'validate_plural_forms' );
+$ar_locale = GP_Locales::by_slug( 'ar' );
+$transfer = (object) [ 'id' => 9, 'singular' => '%d domain transfer has failed recently.', 'plural' => '%d domain transfers have failed recently.' ];
+$spelled = [ 'لم يفشل أي نقل نطاق مؤخرًا.', 'فشل نقل نطاق واحد مؤخرًا.', 'فشل نقل نطاقين مؤخرًا.', 'فشلت %d عمليات نقل نطاق مؤخرًا.', 'فشلت %d عملية نقل نطاق مؤخرًا.', 'فشلت %d عملية نقل نطاق مؤخرًا.' ];
+check( is_array( $validate->invoke( $generator, $spelled, $transfer, $ar_locale, 6 ) ), 'Arabic zero/one/two forms may omit the count placeholder' );
+$bad_many = $spelled;
+$bad_many[3] = 'فشلت عمليات نقل نطاق مؤخرًا.';
+check( $validate->invoke( $generator, $bad_many, $transfer, $ar_locale, 6 ) instanceof WP_Error, 'multi-number Arabic form must keep the count placeholder' );
+$mixed = (object) [ 'id' => 10, 'singular' => '%d site in %s', 'plural' => '%d sites in %s' ];
+check( $validate->invoke( $generator, [ 'لا مواقع في %s', '%d s %s', '%d s %s', '%d s %s', '%d s %s', '%d s %s' ], $mixed, $ar_locale, 6 ) instanceof WP_Error, 'non-positional count cannot be dropped beside other placeholders' );
+$positional = (object) [ 'id' => 11, 'singular' => '%1$d site in %2$s', 'plural' => '%1$d sites in %2$s' ];
+check( is_array( $validate->invoke( $generator, [ 'لا مواقع في %2$s', '%1$d s %2$s', '%1$d s %2$s', '%1$d s %2$s', '%1$d s %2$s', '%1$d s %2$s' ], $positional, $ar_locale, 6 ) ), 'positional count can be dropped in a fixed-number form' );
 
 // Assert the real gap selector requires complete current plurals, even in preserve mode.
 $wpdb = new class {

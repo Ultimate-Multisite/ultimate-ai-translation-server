@@ -2676,8 +2676,12 @@ class Translation_Generator {
             // Every form may use the plural source's placeholders: _n() callers always pass
             // the arguments the plural needs, so "Show %d more" renders "1" for n=1. A form
             // used only for n=1 may alternatively match the singular ("Show 1 more").
+            // Any form used for exactly one number (Arabic n=0, n=1 and n=2) may spell
+            // that number out and drop the count placeholder ("لم يفشل أي نقل").
+            $numbers = $locale->numbers_for_index( $form_index );
             $valid = self::placeholders_match( $original->plural, $form )
-                || ( [ 1 ] === $locale->numbers_for_index( $form_index ) && self::placeholders_match( $original->singular, $form ) );
+                || ( [ 1 ] === $numbers && self::placeholders_match( $original->singular, $form ) )
+                || ( 1 === count( $numbers ) && self::placeholders_match_without_count( $original->plural, $form ) );
             if ( ! $valid ) {
                 return new \WP_Error( 'invalid_plural_placeholders', 'A plural form is empty or changes source placeholders.' );
             }
@@ -2872,6 +2876,46 @@ class Translation_Generator {
         sort( $expected );
         sort( $actual );
         return $expected === $actual;
+    }
+
+    /**
+     * Accept a fixed-number plural form that omits exactly one count placeholder.
+     *
+     * Only safe for sprintf(): the omitted placeholder is the source's only one,
+     * or every source placeholder is positional ("%1$d"), so the remaining
+     * arguments keep their meaning.
+     */
+    private static function placeholders_match_without_count( string $source, string $translated ): bool {
+        $pattern = '/(?<!%)%(?!%)(?:[1-9][0-9]*\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[bcdeEfFgGosuxX]/';
+        preg_match_all( $pattern, $source, $source_matches );
+        preg_match_all( $pattern, $translated, $translated_matches );
+        $expected = $source_matches[0];
+        $actual   = $translated_matches[0];
+        if ( count( $actual ) + 1 !== count( $expected ) ) {
+            return false;
+        }
+        if ( count( $expected ) > 1 ) {
+            foreach ( $expected as $placeholder ) {
+                if ( ! preg_match( '/^%[1-9][0-9]*\$/', $placeholder ) ) {
+                    return false;
+                }
+            }
+        }
+        foreach ( $expected as $index => $placeholder ) {
+            if ( ! preg_match( '/[dsu]$/', $placeholder ) ) {
+                continue;
+            }
+            $remaining = $expected;
+            unset( $remaining[ $index ] );
+            $remaining = array_values( $remaining );
+            $sorted    = $actual;
+            sort( $remaining );
+            sort( $sorted );
+            if ( $remaining === $sorted ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
