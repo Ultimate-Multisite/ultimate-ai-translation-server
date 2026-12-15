@@ -2676,8 +2676,12 @@ class Translation_Generator {
             // Every form may use the plural source's placeholders: _n() callers always pass
             // the arguments the plural needs, so "Show %d more" renders "1" for n=1. A form
             // used only for n=1 may alternatively match the singular ("Show 1 more").
+            // Any form used for exactly one number (Arabic 0 and 2) may spell the number
+            // out and drop trailing placeholders ("فشل نقل نطاقين" for "%d transfers").
+            $numbers = $locale->numbers_for_index( $form_index );
             $valid = self::placeholders_match( $original->plural, $form )
-                || ( [ 1 ] === $locale->numbers_for_index( $form_index ) && self::placeholders_match( $original->singular, $form ) );
+                || ( [ 1 ] === $numbers && self::placeholders_match( $original->singular, $form ) )
+                || ( is_array( $numbers ) && 1 === count( $numbers ) && self::placeholders_safely_omitted( $original->plural, $form ) );
             if ( ! $valid ) {
                 return new \WP_Error( 'invalid_plural_placeholders', 'A plural form is empty or changes source placeholders.' );
             }
@@ -2872,6 +2876,43 @@ class Translation_Generator {
         sort( $expected );
         sort( $actual );
         return $expected === $actual;
+    }
+
+    /**
+     * Whether a translation keeps only placeholders the source can still feed correctly.
+     *
+     * sprintf() ignores unused trailing arguments, so sequential placeholders may be
+     * dropped only from the end; positional ones (%1$s) may be dropped individually.
+     */
+    private static function placeholders_safely_omitted( string $source, string $translated ): bool {
+        $pattern = '/(?<!%)%(?!%)(?:[1-9][0-9]*\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[bcdeEfFgGosuxX]/';
+        preg_match_all( $pattern, $source, $source_matches );
+        preg_match_all( $pattern, $translated, $translated_matches );
+        $expected = $source_matches[0];
+        $actual   = $translated_matches[0];
+        if ( count( $actual ) >= count( $expected ) ) {
+            return false;
+        }
+        $all_positional = static function ( array $list ): bool {
+            foreach ( $list as $placeholder ) {
+                if ( ! str_contains( $placeholder, '$' ) ) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if ( $all_positional( $expected ) && $all_positional( $actual ) ) {
+            $remaining = $expected;
+            foreach ( $actual as $placeholder ) {
+                $key = array_search( $placeholder, $remaining, true );
+                if ( false === $key ) {
+                    return false;
+                }
+                unset( $remaining[ $key ] );
+            }
+            return true;
+        }
+        return array_slice( $expected, 0, count( $actual ) ) === $actual;
     }
 
     /**
