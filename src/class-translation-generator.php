@@ -2885,11 +2885,30 @@ class Translation_Generator {
      * dropped only from the end; positional ones (%1$s) may be dropped individually.
      */
     private static function placeholders_safely_omitted( string $source, string $translated ): bool {
-        $pattern = '/(?<!%)%(?!%)(?:[1-9][0-9]*\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[bcdeEfFgGosuxX]/';
-        preg_match_all( $pattern, $source, $source_matches );
-        preg_match_all( $pattern, $translated, $translated_matches );
-        $expected = $source_matches[0];
-        $actual   = $translated_matches[0];
+        $pattern = "/%(?:%|(?:[1-9][0-9]*\$)?(?:[-+0 ]|'[^%])*(?:[0-9]+)?(?:\.[0-9]+)?[bcdeEfFgGhHosuxX])/";
+        $extract = static function ( string $text ) use ( $pattern ): ?array {
+            preg_match_all( $pattern, $text, $matches, PREG_OFFSET_CAPTURE );
+            $placeholders = [];
+            $offset       = 0;
+            foreach ( $matches[0] as [ $placeholder, $position ] ) {
+                if ( str_contains( substr( $text, $offset, $position - $offset ), '%' ) ) {
+                    return null;
+                }
+                if ( '%%' !== $placeholder ) {
+                    $placeholders[] = $placeholder;
+                }
+                $offset = $position + strlen( $placeholder );
+            }
+            if ( str_contains( substr( $text, $offset ), '%' ) ) {
+                return null;
+            }
+            return $placeholders;
+        };
+        $expected = $extract( $source );
+        $actual   = $extract( $translated );
+        if ( null === $expected || null === $actual ) {
+            return false;
+        }
         if ( count( $actual ) >= count( $expected ) ) {
             return false;
         }
