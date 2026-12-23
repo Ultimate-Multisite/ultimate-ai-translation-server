@@ -1457,15 +1457,24 @@ class Translation_Generator {
         $locale_slug = $gp_locale && ! empty( $gp_locale->slug ) ? (string) $gp_locale->slug : 'de';
 
         // Plugins have stable/dev sub-projects; themes export from the theme project.
-        $export_url = sprintf(
-            'https://translate.wordpress.org/projects/%s/%s/%s%s/default/export-translations/?format=po',
-            rawurlencode( $project_prefix ),
-            rawurlencode( $textdomain ),
-            'theme' === $target_type ? '' : 'stable/',
-            rawurlencode( $locale_slug )
-        );
+        // A plugin released from trunk has no tag, so WordPress.org creates no stable
+        // sub-project for it (404): dev holds the released strings.
+        $response = null;
+        foreach ( 'theme' === $target_type ? [ '' ] : [ 'stable/', 'dev/' ] as $sub_project ) {
+            $export_url = sprintf(
+                'https://translate.wordpress.org/projects/%s/%s/%s%s/default/export-translations/?format=po',
+                rawurlencode( $project_prefix ),
+                rawurlencode( $textdomain ),
+                $sub_project,
+                rawurlencode( $locale_slug )
+            );
 
-        $response = wp_remote_get( $export_url, [ 'timeout' => 60 ] );
+            $response = wp_remote_get( $export_url, [ 'timeout' => 60 ] );
+            if ( is_wp_error( $response ) || 404 !== wp_remote_retrieve_response_code( $response ) ) {
+                break;
+            }
+        }
+
         if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
             return null;
         }
