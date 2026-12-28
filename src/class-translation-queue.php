@@ -50,6 +50,13 @@ class Translation_Queue {
     private const STALE_PROCESSING_SECONDS = 7200;
 
     /**
+     * Prefix for database advisory locks that serialize queue admission.
+     *
+     * @var string
+     */
+    private const QUEUE_ADMISSION_LOCK_PREFIX = 'gratis_ai_ts_queue_';
+
+    /**
      * Get the singleton instance.
      *
      * @since 1.0.0
@@ -82,6 +89,7 @@ class Translation_Queue {
     public function init(): void {
         add_action( 'gratis_ai_ts_process_queue', [ $this, 'process_queue' ] );
         add_action( 'gratis_ai_ts_cleanup_old_jobs', [ $this, 'cleanup_old_jobs' ] );
+        add_action( 'gratis_ai_ts_refresh_sources', [ $this, 'refresh_sources' ] );
         add_action( 'gratis_ai_ts_generate_translation', [ $this, 'handle_generate_translation' ] );
         add_action( 'gratis_ai_ts_retry_transient_job', [ $this, 'handle_transient_retry' ], 10, 1 );
 
@@ -108,6 +116,37 @@ class Translation_Queue {
         if ( false === as_next_scheduled_action( 'gratis_ai_ts_cleanup_old_jobs', [], 'gratis_ai_ts' ) ) {
             as_schedule_recurring_action( time(), DAY_IN_SECONDS, 'gratis_ai_ts_cleanup_old_jobs', [], 'gratis_ai_ts' );
         }
+
+        if ( false === as_next_scheduled_action( 'gratis_ai_ts_refresh_sources', [], 'gratis_ai_ts' ) ) {
+            as_schedule_recurring_action( time(), DAY_IN_SECONDS, 'gratis_ai_ts_refresh_sources', [], 'gratis_ai_ts' );
+        }
+    }
+
+    /**
+     * Refresh a bounded batch of WordPress.org project originals.
+     *
+     * The cursor advances between daily runs so installations with many projects
+     * never spend a full Action Scheduler request checking their catalogue.
+     *
+     * @return void
+     */
+    public function refresh_sources(): void {
+        $batch_size = min( 50, max( 1, (int) get_site_option( 'gratis_ai_ts_source_refresh_batch_size', 20 ) ) );
+        $offset     = max( 0, (int) get_site_option( 'gratis_ai_ts_source_refresh_offset', 0 ) );
+        $generator  = Translation_Generator::instance();
+        $targets    = $generator->get_wporg_project_targets( $batch_size, $offset );
+
+        foreach ( $targets as $target ) {
+            $result = $generator->refresh_project_source( $target['target_type'], $target['textdomain'] );
+            if ( is_wp_error( $result ) ) {
+                error_log( sprintf( 'Gratis AI Translations Server could not refresh source strings for %s: %s', $target['textdomain'], $result->get_error_message() ) );
+            }
+        }
+
+        update_site_option(
+            'gratis_ai_ts_source_refresh_offset',
+            count( $targets ) < $batch_size ? 0 : $offset + count( $targets )
+        );
     }
 
     /**
@@ -168,6 +207,12 @@ class Translation_Queue {
 
         $target_type   = self::normalize_target_type( $target_type );
         $plugin_source = self::normalize_plugin_source( $plugin_source );
+
+        // WordPress never requests packages for GlotPress-only locales, and
+        // Traduttore names their ZIPs without a locale, so they collide.
+        if ( ! self::is_wordpress_locale( $locale ) ) {
+            return false;
+        }
 
         // Check if job already exists.
         $existing = $this->get_job($textdomain, $version, $locale, $target_type);
@@ -717,6 +762,78 @@ class Translation_Queue {
     }
 
     /**
+     * Atomically claim the next pending job when a processing slot is available.
+     *
+     * The advisory lock is held only while checking capacity and conditionally
+     * updating the selected row. Provider work runs after the lock is released.
+     *
+     * @param array $exclude_job_ids Job IDs to skip for this lookup.
+     * @return array|null Claimed job data, or null when no slot/job is available.
+     */
+    public function claim_next_pending_job(array $exclude_job_ids = []): ?array {
+        global $wpdb;
+
+        $lock_name = $this->get_queue_admission_lock_name();
+        $acquired  = 1 === (int) $wpdb->get_var(
+            $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name )
+        );
+
+        if ( ! $acquired ) {
+            return null;
+        }
+
+        try {
+            if ( $this->get_available_slots() <= 0 ) {
+                return null;
+            }
+
+            $job = $this->get_next_pending_job( $exclude_job_ids );
+            if ( ! $job ) {
+                return null;
+            }
+
+            $started_at = current_time( 'mysql' );
+            $claimed    = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE {$this->table_name}
+                    SET status = %s, started_at = %s
+                    WHERE id = %d AND status = %s",
+                    'processing',
+                    $started_at,
+                    (int) $job['id'],
+                    'pending'
+                )
+            );
+
+            if ( 1 !== $claimed ) {
+                return null;
+            }
+
+            $job['status']     = 'processing';
+            $job['started_at'] = $started_at;
+
+            return $job;
+        } finally {
+            $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+        }
+    }
+
+    /**
+     * Get the advisory-lock name for this database queue.
+     *
+     * @return string Database-scoped lock name.
+     */
+    private function get_queue_admission_lock_name(): string {
+        global $wpdb;
+
+        return self::QUEUE_ADMISSION_LOCK_PREFIX . substr(
+            hash( 'sha256', (string) $wpdb->dbname . ':' . $this->table_name ),
+            0,
+            32
+        );
+    }
+
+    /**
      * Process the queue.
      *
      * @since 1.0.0
@@ -734,16 +851,13 @@ class Translation_Queue {
         $processed_job_ids = [];
 
         for ($i = 0; $i < $slots_available; $i++) {
-            $job = $this->get_next_pending_job( $processed_job_ids );
+            $job = $this->claim_next_pending_job( $processed_job_ids );
 
             if (!$job) {
                 break;
             }
 
             $processed_job_ids[] = (int) $job['id'];
-
-            // Mark as processing.
-            $this->update_job_status((int) $job['id'], 'processing');
 
             // Process the job.
             $this->process_job((int) $job['id']);
@@ -1053,6 +1167,45 @@ class Translation_Queue {
     }
 
     /**
+     * Return jobs blocked by the incomplete-plural package guard to pending.
+     *
+     * These jobs were already approved before failing, so they skip the
+     * requested-review step. Jobs whose sets are still incomplete fail again at
+     * the same guard without provider spend.
+     *
+     * @param string $textdomain Optional textdomain filter.
+     * @return int Number of jobs requeued.
+     */
+    public function requeue_incomplete_plural_failures( string $textdomain = '' ): int {
+        global $wpdb;
+
+        $sql    = "SELECT id FROM {$this->table_name} WHERE status = %s AND error_message LIKE %s";
+        $params = [ 'failed', $wpdb->esc_like( Translation_Generator::INCOMPLETE_PLURALS_ERROR_PREFIX ) . '%' ];
+        if ( '' !== $textdomain ) {
+            $sql     .= ' AND textdomain = %s';
+            $params[] = $textdomain;
+        }
+
+        $requeued = 0;
+        foreach ( (array) $wpdb->get_col( $wpdb->prepare( $sql, ...$params ) ) as $job_id ) {
+            $this->clear_transient_retry_attempts( (int) $job_id );
+            if ( $this->update_job_status( (int) $job_id, 'pending', [
+                'error_message' => null,
+                'started_at'    => null,
+                'completed_at'  => null,
+            ] ) ) {
+                ++$requeued;
+            }
+        }
+
+        if ( $requeued > 0 ) {
+            $this->schedule_queue_processing();
+        }
+
+        return $requeued;
+    }
+
+    /**
      * Reset a failed job so a new API request can queue it again.
      *
      * @since 1.1.1
@@ -1198,6 +1351,54 @@ class Translation_Queue {
      */
     public function reject_job(int $job_id): bool {
         return $this->delete_job($job_id);
+    }
+
+    /**
+     * Whether a job locale maps to a WordPress locale.
+     *
+     * Accepts a WordPress locale (de_DE, et) or a GlotPress slug whose locale
+     * defines `wp_locale`. GlotPress-only locales (fj, fon, …) are rejected.
+     * When GlotPress locales are unavailable the check cannot run, so it allows.
+     *
+     * @param string $locale Job locale.
+     * @return bool True when WordPress can request this locale.
+     */
+    public static function is_wordpress_locale( string $locale ): bool {
+        if ( ! class_exists( '\GP_Locales' ) ) {
+            return true;
+        }
+        if ( \GP_Locales::by_field( 'wp_locale', $locale ) ) {
+            return true;
+        }
+        $gp_locale = \GP_Locales::by_slug( $locale );
+
+        return $gp_locale && ! empty( $gp_locale->wp_locale );
+    }
+
+    /**
+     * Delete jobs whose locale has no WordPress locale.
+     *
+     * @param bool $dry_run Only count when true.
+     * @return array<string,int> Job counts keyed by "status locale".
+     */
+    public function purge_unsupported_locale_jobs( bool $dry_run = true ): array {
+        global $wpdb;
+
+        $counts = [];
+        $rows   = $wpdb->get_results( "SELECT id, locale, status FROM {$this->table_name}", ARRAY_A );
+        foreach ( (array) $rows as $row ) {
+            if ( self::is_wordpress_locale( (string) $row['locale'] ) ) {
+                continue;
+            }
+            $key            = $row['status'] . ' ' . $row['locale'];
+            $counts[ $key ] = ( $counts[ $key ] ?? 0 ) + 1;
+            if ( ! $dry_run ) {
+                $this->delete_job( (int) $row['id'] );
+            }
+        }
+        ksort( $counts );
+
+        return $counts;
     }
 
     /**

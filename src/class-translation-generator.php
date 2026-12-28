@@ -54,6 +54,60 @@ class Translation_Generator {
     private const AI_TRANSLATION_SOURCE = 'ai';
 
     /**
+     * GlotPress project meta key recording the release whose POT last populated originals.
+     *
+     * Each WordPress.org target shares one GlotPress project across versions, so
+     * originals follow only the newest release; older-version jobs never lower it.
+     *
+     * @var string
+     */
+    public const SOURCE_VERSION_META_KEY = 'gratis_ai_ts_source_version';
+
+    /**
+     * WordPress.org release metadata cached for the current request.
+     *
+     * @var array<string,object|null>
+     */
+    private array $wporg_release_cache = [];
+
+    /**
+     * Provider errors caused by a malformed or short model response rather than
+     * an unusable request. Retrying the same strings in smaller batches usually
+     * succeeds because models drop or merge items more often in long batches.
+     *
+     * @var string[]
+     */
+    private const SPLITTABLE_BATCH_ERROR_CODES = [
+        'superdav_translation_count_mismatch',
+        'superdav_invalid_translation_json',
+        'superdav_missing_translations',
+        'superdav_invalid_translation_item',
+        'superdav_missing_content',
+    ];
+
+    /**
+     * Maximum times a malformed batch is halved before the job fails.
+     * Depth 3 bounds a 50-string batch to at most 15 provider requests.
+     *
+     * @var int
+     */
+    private const MAX_BATCH_SPLIT_DEPTH = 3;
+
+    /**
+     * Provider attempts for one plural original before it fails validation.
+     *
+     * @var int
+     */
+    private const PLURAL_ATTEMPTS = 2;
+
+    /**
+     * Error prefix shared by the package guard and bulk retry selection.
+     *
+     * @var string
+     */
+    public const INCOMPLETE_PLURALS_ERROR_PREFIX = 'Incomplete plural translations';
+
+    /**
      * Instance of this class.
      *
      * @since 1.0.0
@@ -114,6 +168,9 @@ class Translation_Generator {
         }
 
         $is_theme = 'theme' === $target_type;
+        // Ultimate Multisite add-ons have existing GlotPress projects beneath
+        // ultimatemultisite/, not plugins/. Keep the main plugin in plugins/.
+        $is_ultimate_addon = ! $is_theme && 1 === preg_match( '/\Aultimate-multisite-[a-z0-9-]+\z/', $textdomain );
 
         return [
             'target_type'            => $target_type,
@@ -121,8 +178,8 @@ class Translation_Generator {
             'version'                => $version,
             'source'                 => 'unknown',
             'source_authoritative'   => true,
-            'project_parent_slug'    => $is_theme ? 'themes' : 'plugins',
-            'project_parent_name'    => $is_theme ? 'Themes' : 'Plugins',
+            'project_parent_slug'    => $is_ultimate_addon ? 'ultimatemultisite' : ( $is_theme ? 'themes' : 'plugins' ),
+            'project_parent_name'    => $is_ultimate_addon ? 'Ultimate Multisite' : ( $is_theme ? 'Themes' : 'Plugins' ),
             'wporg_project_prefix'   => $is_theme ? 'wp-themes' : 'wp-plugins',
             'wporg_translation_type' => $is_theme ? 'themes' : 'plugins',
         ];
@@ -136,6 +193,9 @@ class Translation_Generator {
      */
     public function init(): void {
         add_action( 'gratis_ai_ts_generate_translation', [ $this, 'generate_translation' ], 10, 1 );
+        // Traduttore regenerates versionless ZIPs after translation changes.
+        // Rebind only canonical add-on output to its latest completed job.
+        add_action( 'traduttore.zip_generated', [ $this, 'attest_regenerated_addon_package' ], 20, 4 );
     }
 
     /**
@@ -151,6 +211,12 @@ class Translation_Generator {
 
         if ( ! $job ) {
             return false;
+        }
+
+        // Jobs queued before locale validation: reject without provider spend.
+        if ( ! Translation_Queue::is_wordpress_locale( (string) $job['locale'] ) ) {
+            $queue->reject_job( $job_id );
+            return true;
         }
 
         $target_type = $this->normalize_target_type( $job['target_type'] ?? 'plugin' );
@@ -189,52 +255,37 @@ class Translation_Generator {
                 return false;
             }
 
-            // Step 3: Import originals + human translations from wordpress.org.
-            //
-            // For wp.org plugins, the GlotPress export endpoint at
-            // translate.wordpress.org exports ALL source strings (translated +
-            // untranslated) for a given locale in one request. This single
-            // download replaces the old 3-step flow (POT download + separate
-            // human translation import).
-            //
-            // Suppress gp-openai-translate's Automation hook during originals
-            // import — without this, Automation::on_originals_imported() fires
-            // and schedules AI translations for ALL configured locales.
+            // Step 3: Refresh originals from the newest complete source
+            // (translate.wordpress.org stable export, or the local POT for
+            // non-WordPress.org targets), then import human translations.
             $this->suppress_automation_hooks();
             try {
-                $import_ok = $this->import_from_wporg_glotpress( $project, $translation_set, $target_type, $job['textdomain'], $job['locale'] );
+                $import_ok = $this->import_from_wporg_glotpress( $project, $translation_set, $target_type, $job['textdomain'], $job['version'], $job['locale'] );
             } finally {
                 $this->restore_automation_hooks();
             }
 
             if ( ! $import_ok ) {
-                // Fallback: try the old POT + human import path for non-wp.org plugins.
-                $this->suppress_automation_hooks();
-                try {
-                    $pot_imported = $this->import_pot_file( $project, $target_type, $job['textdomain'], $job['version'] );
-                } finally {
-                    $this->restore_automation_hooks();
-                }
-
-                if ( ! $pot_imported ) {
-                    $queue->update_job_status( $job_id, 'failed', [
-                        'error_message' => 'Failed to import source strings',
-                    ] );
-                    return false;
-                }
-                $this->import_human_translations( $project, $translation_set, $target_type, $job['textdomain'], $job['locale'] );
+                $queue->update_job_status( $job_id, 'failed', [
+                    'error_message' => 'Failed to import complete source strings (no translate.wordpress.org stable export or local POT available).',
+                ] );
+                return false;
             }
 
             // Step 4b: Get remaining untranslated strings.
-            $originals = $this->get_untranslated_originals( $project, $translation_set );
+            $originals = $this->get_untranslated_originals( $project, $translation_set, true );
 
             if ( empty( $originals ) ) {
+                $this->require_complete_plurals( $project, $translation_set );
                 // All strings already covered by human translations — build package via Traduttore.
                 $zip_provider = new \Required\Traduttore\ZipProvider( $translation_set );
-                $zip_provider->generate_zip_file();
+                if ( ! $zip_provider->generate_zip_file() ) {
+                    throw new \RuntimeException( 'Could not build the approved translation package.' );
+                }
+                $package_url = $this->attest_addon_package( $zip_provider, $job, $project );
 
                 $queue->update_job_status( $job_id, 'completed', [
-                    'package_url'      => $zip_provider->get_zip_url(),
+                    'package_url'      => $package_url,
                     'string_count'     => 0,
                     'translated_count' => 0,
                 ] );
@@ -249,7 +300,10 @@ class Translation_Generator {
             // Resolve WP locale to GP slug for the translator (e.g. fr_FR -> fr).
             $locale_obj = \GP_Locales::by_field( 'wp_locale', $job['locale'] )
                 ?: \GP_Locales::by_slug( $job['locale'] );
-            $gp_locale = $locale_obj ? $locale_obj->slug : $job['locale'];
+            if ( ! $locale_obj ) {
+                throw new \RuntimeException( 'The requested locale is not available in GlotPress.' );
+            }
+            $gp_locale = $locale_obj->slug;
 
             $batch_size                    = max( 1, (int) get_site_option( 'gratis_ai_ts_batch_size', 50 ) );
             $batches                       = array_chunk( $originals, $batch_size );
@@ -278,18 +332,7 @@ class Translation_Generator {
                     break;
                 }
 
-                $strings      = array_column( $batch, 'singular' );
-                $contexts     = array_column( $batch, 'context' );
-                $original_ids = array_column( $batch, 'id' );
-
-                // translate_batch returns a positional array of translated strings.
-                $translated = $translator->translate_batch(
-                    $gp_locale,
-                    $strings,
-                    $contexts,
-                    $original_ids,
-                    $project->id
-                );
+                $translated = $this->translate_originals( $translator, $batch, $locale_obj, (int) $project->id );
 
                 if ( is_wp_error( $translated ) ) {
                     $error_message = Superdav_AI_Client::redact_error_message( $translated->get_error_message() );
@@ -322,7 +365,9 @@ class Translation_Generator {
                 }
 
                 // Map positional results back to originals by index.
-                $this->save_translations( $translation_set, $batch, $translated );
+                if ( ! $this->save_translations( $translation_set, $batch, $translated, true, true ) ) {
+                    throw new \RuntimeException( 'Could not save the complete translation batch.' );
+                }
                 $total_translated += count( $translated );
                 $batches_processed++;
 
@@ -348,13 +393,17 @@ class Translation_Generator {
             }
 
             // Step 6: Build package via Traduttore's ZipProvider.
+            $this->require_complete_plurals( $project, $translation_set );
             $zip_provider = new \Required\Traduttore\ZipProvider( $translation_set );
-            $zip_provider->generate_zip_file();
+            if ( ! $zip_provider->generate_zip_file() ) {
+                throw new \RuntimeException( 'Could not build the approved translation package.' );
+            }
+            $package_url = $this->attest_addon_package( $zip_provider, $job, $project );
 
             // Step 7: Mark job as completed with final token usage.
             $usage = $translator->get_accumulated_usage();
             $queue->update_job_status( $job_id, 'completed', [
-                'package_url'       => $zip_provider->get_zip_url(),
+                'package_url'       => $package_url,
                 'string_count'      => $total_string_count,
                 'translated_count'  => $translated_count_before_run + $total_translated,
                 'prompt_tokens'     => $prompt_tokens_before_run + $usage['prompt_tokens'],
@@ -543,12 +592,13 @@ class Translation_Generator {
                         $strings      = array_column( $batch, 'singular' );
                         $contexts     = array_column( $batch, 'context' );
                         $original_ids = array_column( $batch, 'id' );
-                        $translated   = $translator->translate_batch(
+                        $translated   = $this->translate_batch_with_split(
+                            $translator,
                             $locale_obj->slug,
                             $strings,
                             $contexts,
                             $original_ids,
-                            $domain_job['project']->id
+                            (int) $domain_job['project']->id
                         );
 
                         if ( is_wp_error( $translated ) ) {
@@ -708,7 +758,7 @@ class Translation_Generator {
             return new \WP_Error( 'core_zip_unavailable', 'The PHP ZipArchive extension is required to import WordPress core translations.' );
         }
 
-        $temporary_zip = wp_tempnam( 'gratis-ai-core-' . md5( $version . $locale ) . '.zip' );
+        $temporary_zip = $this->temp_file( 'gratis-ai-core-' . md5( $version . $locale ) . '.zip' );
         if ( ! $temporary_zip || false === file_put_contents( $temporary_zip, wp_remote_retrieve_body( $response ) ) ) {
             return new \WP_Error(
                 'core_translation_write_failed',
@@ -846,7 +896,7 @@ class Translation_Generator {
             require_once ABSPATH . WPINC . '/pomo/po.php';
         }
 
-        $temporary_po = wp_tempnam( 'gratis-ai-core-import.po' );
+        $temporary_po = $this->temp_file( 'gratis-ai-core-import.po' );
         if ( ! $temporary_po || false === file_put_contents( $temporary_po, $po_content ) ) {
             return false;
         }
@@ -881,14 +931,11 @@ class Translation_Generator {
             return false;
         }
 
-        $prevent_overwrite = static function( bool $import_over ): bool {
-            return false;
-        };
-        add_filter( 'gp_translation_set_import_over_existing', $prevent_overwrite, PHP_INT_MAX, 1 );
-        try {
-            $translation_set->import( $po, 'current' );
-        } finally {
-            remove_filter( 'gp_translation_set_import_over_existing', $prevent_overwrite, PHP_INT_MAX );
+        foreach ( $po->entries as $entry ) {
+            $original = \GP::$original->by_project_id_and_entry( $project->id, $entry, '+active' );
+            if ( $original && ! empty( $entry->translations ) ) {
+                Human_Translations::import_entry( $original, $translation_set, $entry );
+            }
         }
 
         return $this->replace_ai_core_translations_with_official( $project, $translation_set, $po );
@@ -947,9 +994,8 @@ class Translation_Generator {
     /**
      * Replace prior AI core gap-fills with matching official human translations.
      *
-     * GlotPress' import-over-existing filter does not expose the existing
-     * translation, so imports first preserve every value and this pass replaces
-     * only translations carrying this server's explicit AI provenance marker.
+     * Imports first preserve every current value. This pass lets complete official
+     * entries replace marked AI rows; incomplete entries remain suggestions.
      *
      * @param object $project         Core domain project.
      * @param object $translation_set Core domain translation set.
@@ -962,7 +1008,7 @@ class Translation_Generator {
         }
 
         foreach ( $po->entries as $entry ) {
-            if ( empty( $entry->translations ) ) {
+            if ( ! array_filter( $entry->translations ?? [], static fn( $form ) => is_string( $form ) && '' !== trim( $form ) ) ) {
                 continue;
             }
 
@@ -980,16 +1026,7 @@ class Translation_Generator {
                 continue;
             }
 
-            if ( ! $existing->save( $this->translation_data_from_po_entry( $entry ) ) ) {
-                return false;
-            }
-
-            if ( false === gp_update_meta(
-                $existing->id,
-                self::AI_TRANSLATION_SOURCE_META_KEY,
-                'wporg',
-                'translation'
-            ) ) {
+            if ( ! Human_Translations::import_entry( $original, $translation_set, $entry, true ) ) {
                 return false;
             }
         }
@@ -1372,151 +1409,460 @@ class Translation_Generator {
     }
 
     /**
-     * Import originals and human translations from wordpress.org's GlotPress.
-     *
-     * Uses the translate.wordpress.org export endpoint which returns ALL source
-     * strings (translated + untranslated) for a locale in one PO file. This
-     * single request replaces the old multi-step flow:
-     * - Originals import (was: download POT from SVN, fallback to merged POs)
-     * - Human translation import (was: download zip from translations API)
+     * Import newest-release originals and optional human translations.
      *
      * @since 1.2.0
      * @param object $project         GlotPress project.
      * @param object $translation_set GlotPress translation set.
      * @param string $target_type     Target type: 'plugin' or 'theme'.
      * @param string $textdomain      Plugin/theme textdomain or slug.
+     * @param string $version         Requested plugin/theme version.
      * @param string $wp_locale       WordPress locale (e.g. 'ro_RO').
-     * @return bool True if import succeeded, false if the export endpoint is unavailable.
+     * @return bool True if complete originals are available.
      */
-    private function import_from_wporg_glotpress( object $project, object $translation_set, string $target_type, string $textdomain, string $wp_locale ): bool {
-        // Map WordPress locale (ro_RO) to GlotPress slug (ro).
-        $gp_locale = \GP_Locales::by_field( 'wp_locale', $wp_locale );
-        if ( ! $gp_locale ) {
-            return false;
-        }
+    private function import_from_wporg_glotpress( object $project, object $translation_set, string $target_type, string $textdomain, string $version, string $wp_locale ): bool {
+        $source = $this->select_source( $project, $target_type, $textdomain, $wp_locale );
 
-        $metadata = self::resolve_target_metadata( $target_type, $textdomain );
-        if ( ! $metadata || 'core' === $metadata['target_type'] ) {
-            return false;
-        }
-
-        $project_prefix = (string) $metadata['wporg_project_prefix'];
-
-        $export_url = sprintf(
-            'https://translate.wordpress.org/projects/%s/%s/stable/%s/default/export-translations/?format=po',
-            $project_prefix,
-            $textdomain,
-            $gp_locale->slug
-        );
-
-        $response = wp_remote_get( $export_url, [ 'timeout' => 30 ] );
-
-        if ( is_wp_error( $response ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
-            return false; // Not a wp.org plugin, or endpoint unavailable.
-        }
-
-        $content = wp_remote_retrieve_body( $response );
-        if ( empty( $content ) || strpos( $content, 'msgid' ) === false ) {
-            return false;
-        }
-
-        // Parse the PO export.
-        if ( ! class_exists( 'PO' ) ) {
-            require_once ABSPATH . WPINC . '/pomo/po.php';
-        }
-
-        $tmp_po = get_temp_dir() . $textdomain . '-' . $wp_locale . '-wporg-export.po';
-        file_put_contents( $tmp_po, $content );
-
-        $po = new \PO();
-        if ( ! $po->import_from_file( $tmp_po ) ) {
-            @unlink( $tmp_po );
-            return false;
-        }
-        @unlink( $tmp_po );
-
-        // Import originals if the project doesn't have any yet.
-        global $wpdb;
-        $existing_count = (int) $wpdb->get_var( $wpdb->prepare(
-            "SELECT COUNT(*) FROM {$wpdb->gp_originals} WHERE project_id = %d AND status = '+active'",
-            $project->id
-        ) );
-
-        if ( 0 === $existing_count ) {
-            // Strip translations from entries before passing to import_for_project().
-            // import_for_project creates originals AND translations if msgstr is
-            // non-empty, but we want to control translation import separately
-            // (with proper user_id tracking). Passing entries with translations
-            // also causes import_for_project to skip untranslated entries.
-            $originals_po = new \PO();
-            foreach ( $po->entries as $entry ) {
-                $clean                 = clone $entry;
-                $clean->translations   = [];
-                $originals_po->entries[] = $clean;
-            }
-
-            \GP::$original->import_for_project( $project, $originals_po );
-        }
-
-        // Import human translations (entries with non-empty msgstr).
-        // Match by both singular AND context to handle entries like
-        // "User Switching" which appear twice with different contexts.
-        $imported = 0;
-        foreach ( $po->entries as $entry ) {
-            if ( empty( $entry->translations[0] ) ) {
-                continue;
-            }
-
-            $find_args = [
-                'project_id' => $project->id,
-                'singular'   => $entry->singular,
-                'status'     => '+active',
-            ];
-            if ( ! empty( $entry->context ) ) {
-                $find_args['context'] = $entry->context;
-            }
-
-            $original = \GP::$original->find_one( $find_args );
-
-            if ( ! $original ) {
-                continue;
-            }
-
-            // Skip if already has a current translation.
-            $existing = \GP::$translation->find_one( [
-                'original_id'        => $original->id,
-                'translation_set_id' => $translation_set->id,
-                'status'             => 'current',
-            ] );
-
-            if ( $existing ) {
-                // Replace AI translations (user_id = 0) with human ones if different.
-                if ( (int) $existing->user_id === 0 && $existing->translation_0 !== $entry->translations[0] ) {
-                    $existing->save( [
-                        'translation_0' => $entry->translations[0],
-                        'translation_1' => ! empty( $entry->translations[1] ) ? $entry->translations[1] : null,
-                    ] );
+        if ( null !== $source ) {
+            try {
+                $imported = $this->import_originals_file( $project, $source['path'] );
+            } finally {
+                if ( $source['temporary'] ) {
+                    @unlink( $source['path'] );
                 }
-                continue;
             }
 
-            $data = [
-                'original_id'        => $original->id,
-                'translation_set_id' => $translation_set->id,
-                'translation_0'      => $entry->translations[0],
-                'status'             => 'current',
-                'user_id'            => 0,
-            ];
-
-            if ( ! empty( $entry->translations[1] ) ) {
-                $data['translation_1'] = $entry->translations[1];
+            if ( ! $imported ) {
+                return false;
             }
-
-            \GP::$translation->create( $data );
-            ++$imported;
+            $this->record_source_version( $project, $source['version'] );
+        } elseif ( ! $this->project_has_active_originals( $project ) ) {
+            return false;
         }
+
+        // Translation package exports may be partial, so they can only fill
+        // translations after complete originals are in place above.
+        $this->import_human_translations( $project, $translation_set, $target_type, $textdomain, $version, $wp_locale );
 
         return true;
+    }
+
+    /**
+     * Choose the complete source that should populate the shared project originals.
+     *
+     * Originals follow only the newest release, independent of the job version:
+     * - WordPress.org targets use the translate.wordpress.org stable project
+     *   export, which holds every original for the latest release.
+     * - Other targets use the locally installed POT (or one generated from the
+     *   installed source), versioned by the installed plugin/theme header.
+     *
+     * A recorded source version that is already current skips the download.
+     *
+     * @param object $project     GlotPress project.
+     * @param string $target_type Target type: 'plugin' or 'theme'.
+     * @param string $textdomain  Plugin/theme textdomain or slug.
+     * @param string $wp_locale   Job WordPress locale, used to select an export locale.
+     * @return array{path:string,version:string,temporary:bool}|null Source to import, or null to keep current originals.
+     */
+    private function select_source( object $project, string $target_type, string $textdomain, string $wp_locale ): ?array {
+        $metadata = self::resolve_target_metadata( $target_type, $textdomain );
+        if ( ! $metadata || 'core' === $metadata['target_type'] ) {
+            return null;
+        }
+
+        $target_type  = (string) $metadata['target_type'];
+        $textdomain   = (string) $metadata['textdomain'];
+        $recorded     = $this->get_recorded_source_version( $project );
+        $has_original = $this->project_has_active_originals( $project );
+        $latest       = $this->get_latest_wporg_version( $target_type, $textdomain );
+
+        if ( '' !== $latest ) {
+            if ( $has_original && '' !== $recorded && version_compare( $recorded, $latest, '>=' ) ) {
+                return null;
+            }
+
+            $path = $this->download_wporg_stable_export( (string) $metadata['wporg_project_prefix'], $target_type, $textdomain, $wp_locale );
+
+            return null === $path ? null : [
+                'path'      => $path,
+                'version'   => $latest,
+                'temporary' => true,
+            ];
+        }
+
+        $local_version = $this->get_local_version( $target_type, $textdomain );
+        if ( $has_original && '' !== $recorded && ( '' === $local_version || version_compare( $recorded, $local_version, '>=' ) ) ) {
+            return null;
+        }
+
+        $path = $this->find_local_pot( $target_type, $textdomain );
+        if ( null !== $path ) {
+            return [
+                'path'      => $path,
+                'version'   => $local_version,
+                'temporary' => false,
+            ];
+        }
+
+        $path = $this->generate_pot_from_source( $target_type, $textdomain, '' !== $local_version ? $local_version : 'local' );
+
+        return null === $path ? null : [
+            'path'      => $path,
+            'version'   => $local_version,
+            'temporary' => true,
+        ];
+    }
+
+    /**
+     * Create a unique temporary file.
+     *
+     * wp_tempnam() lives in wp-admin/includes/file.php, which is not loaded in
+     * Action Scheduler, WP-CLI, or REST contexts.
+     *
+     * @param string $name Base filename hint.
+     * @return string Temporary file path, or an empty string on failure.
+     */
+    private function temp_file( string $name ): string {
+        if ( ! function_exists( 'wp_tempnam' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/file.php';
+        }
+
+        return (string) wp_tempnam( $name );
+    }
+
+    /**
+     * Download every original of the latest release from translate.wordpress.org.
+     *
+     * The stable project export contains all originals, translated or not, for
+     * any locale; only singular/plural/context/comments are imported.
+     *
+     * @param string $project_prefix WordPress.org project prefix (wp-plugins or wp-themes).
+     * @param string $target_type    Target type: 'plugin' or 'theme'.
+     * @param string $textdomain     Plugin/theme slug.
+     * @param string $wp_locale      Job WordPress locale.
+     * @return string|null Temporary PO file path, or null when unavailable.
+     */
+    private function download_wporg_stable_export( string $project_prefix, string $target_type, string $textdomain, string $wp_locale ): ?string {
+        $gp_locale = class_exists( '\GP_Locales' )
+            ? ( \GP_Locales::by_field( 'wp_locale', $wp_locale ) ?: \GP_Locales::by_slug( $wp_locale ) )
+            : null;
+        $locale_slug = $gp_locale && ! empty( $gp_locale->slug ) ? (string) $gp_locale->slug : 'de';
+
+        // Plugins have stable/dev sub-projects; themes export from the theme project.
+        // A plugin released from trunk has no tag, so WordPress.org creates no stable
+        // sub-project for it (404): dev holds the released strings.
+        $response = null;
+        foreach ( 'theme' === $target_type ? [ '' ] : [ 'stable/', 'dev/' ] as $sub_project ) {
+            $export_url = sprintf(
+                'https://translate.wordpress.org/projects/%s/%s/%s%s/default/export-translations/?format=po',
+                rawurlencode( $project_prefix ),
+                rawurlencode( $textdomain ),
+                $sub_project,
+                rawurlencode( $locale_slug )
+            );
+
+            $response = wp_remote_get( $export_url, [ 'timeout' => 60 ] );
+            if ( is_wp_error( $response ) || 404 !== wp_remote_retrieve_response_code( $response ) ) {
+                break;
+            }
+        }
+
+        if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
+            return null;
+        }
+
+        $content = (string) wp_remote_retrieve_body( $response );
+        if ( ! str_contains( $content, 'msgid' ) ) {
+            return null;
+        }
+
+        $po_file = $this->temp_file( 'gratis-ai-' . $textdomain . '-stable.po' );
+        if ( ! $po_file || false === file_put_contents( $po_file, $content ) ) {
+            return null;
+        }
+
+        return $po_file;
+    }
+
+    /**
+     * Installed plugin/theme version from its file header.
+     *
+     * @param string $target_type Target type: 'plugin' or 'theme'.
+     * @param string $textdomain  Plugin/theme slug.
+     * @return string Installed version, or an empty string when unknown.
+     */
+    private function get_local_version( string $target_type, string $textdomain ): string {
+        if ( 'theme' === $target_type ) {
+            if ( ! function_exists( 'wp_get_theme' ) ) {
+                return '';
+            }
+            $theme = wp_get_theme( $textdomain );
+
+            return $theme->exists() ? (string) $theme->get( 'Version' ) : '';
+        }
+
+        if ( ! function_exists( 'get_plugins' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+
+        foreach ( get_plugins( '/' . $textdomain ) as $data ) {
+            if ( ! empty( $data['Version'] ) ) {
+                return (string) $data['Version'];
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * Read the release version that last populated a project's originals.
+     *
+     * @param object $project GlotPress project.
+     * @return string Recorded version, or an empty string when unknown.
+     */
+    public function get_recorded_source_version( object $project ): string {
+        if ( ! function_exists( 'gp_get_meta' ) ) {
+            return '';
+        }
+
+        $recorded = gp_get_meta( 'project', (int) $project->id, self::SOURCE_VERSION_META_KEY );
+
+        return is_string( $recorded ) ? $recorded : '';
+    }
+
+    /**
+     * Record the release version that populated a project's originals.
+     *
+     * Never lowers an existing newer record.
+     *
+     * @param object $project GlotPress project.
+     * @param string $version Imported release version.
+     * @return void
+     */
+    private function record_source_version( object $project, string $version ): void {
+        if ( ! function_exists( 'gp_update_meta' ) || '' === $version ) {
+            return;
+        }
+
+        $recorded = $this->get_recorded_source_version( $project );
+        if ( '' !== $recorded && version_compare( $recorded, $version, '>' ) ) {
+            return;
+        }
+
+        gp_update_meta( (int) $project->id, self::SOURCE_VERSION_META_KEY, $version, 'project' );
+    }
+
+    /**
+     * Whether a project has any active originals.
+     *
+     * @param object $project GlotPress project.
+     * @return bool True when active originals exist.
+     */
+    private function project_has_active_originals( object $project ): bool {
+        global $wpdb;
+
+        return (int) $wpdb->get_var( $wpdb->prepare(
+            "SELECT COUNT(*) FROM {$wpdb->gp_originals} WHERE project_id = %d AND status = '+active'",
+            $project->id
+        ) ) > 0;
+    }
+
+    /**
+     * Latest release version published on WordPress.org for a target.
+     *
+     * @param string $target_type Target type: 'plugin' or 'theme'.
+     * @param string $textdomain  Plugin/theme textdomain or slug.
+     * @return string Latest version, or an empty string when unavailable.
+     */
+    public function get_latest_wporg_version( string $target_type, string $textdomain ): string {
+        $metadata = self::resolve_target_metadata( $target_type, $textdomain );
+        if ( ! $metadata || 'core' === $metadata['target_type'] ) {
+            return '';
+        }
+
+        $release = $this->get_wporg_release_info( (string) $metadata['target_type'], (string) $metadata['textdomain'] );
+
+        return $release && isset( $release->version ) && is_scalar( $release->version ) ? (string) $release->version : '';
+    }
+
+    /**
+     * List bounded WordPress.org-backed projects that can refresh their originals.
+     *
+     * @param int    $limit      Maximum projects to return.
+     * @param int    $offset     Project cursor offset.
+     * @param string $textdomain Optional project slug filter.
+     * @return array<int,array{target_type:string,textdomain:string}>
+     */
+    public function get_wporg_project_targets( int $limit, int $offset = 0, string $textdomain = '' ): array {
+        global $wpdb;
+
+        $limit  = max( 1, $limit );
+        $offset = max( 0, $offset );
+        $where  = "parent.slug IN ( %s, %s, %s ) AND child.active = 1";
+        $args   = [ 'plugins', 'themes', 'ultimatemultisite' ];
+
+        if ( '' !== $textdomain ) {
+            $where .= ' AND child.slug = %s';
+            $args[] = $textdomain;
+        }
+
+        $args[] = $limit;
+        $args[] = $offset;
+        $query  = $wpdb->prepare(
+            "SELECT child.slug AS textdomain, parent.slug AS parent_slug
+            FROM {$wpdb->gp_projects} AS child
+            INNER JOIN {$wpdb->gp_projects} AS parent ON parent.id = child.parent_project_id
+            WHERE {$where}
+            ORDER BY parent.slug ASC, child.slug ASC
+            LIMIT %d OFFSET %d",
+            ...$args
+        );
+        $rows = $wpdb->get_results( $query, ARRAY_A );
+
+        if ( ! is_array( $rows ) ) {
+            return [];
+        }
+
+        $targets = [];
+        foreach ( $rows as $row ) {
+            $target_type = 'themes' === $row['parent_slug'] ? 'theme' : 'plugin';
+            $metadata    = self::resolve_target_metadata( $target_type, (string) $row['textdomain'] );
+
+            if ( ! $metadata || 'core' === $metadata['target_type'] || empty( $metadata['wporg_project_prefix'] ) ) {
+                continue;
+            }
+
+            $targets[] = [
+                'target_type' => (string) $metadata['target_type'],
+                'textdomain'  => (string) $metadata['textdomain'],
+            ];
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Refresh one WordPress.org project's originals when a newer release exists.
+     *
+     * @param string $target_type Target type: 'plugin' or 'theme'.
+     * @param string $textdomain  Plugin/theme textdomain or slug.
+     * @param bool   $dry_run     Report the required action without importing.
+     * @return array<string,mixed>|\WP_Error Import result or a skipped/planned status.
+     */
+    public function refresh_project_source( string $target_type, string $textdomain, bool $dry_run = false ): array|\WP_Error {
+        $metadata = self::resolve_target_metadata( $target_type, $textdomain );
+        if ( ! $metadata || 'core' === $metadata['target_type'] || empty( $metadata['wporg_project_prefix'] ) ) {
+            return new \WP_Error( 'invalid_wporg_project', 'The project is not a WordPress.org plugin or theme.' );
+        }
+
+        $target_type = (string) $metadata['target_type'];
+        $textdomain  = (string) $metadata['textdomain'];
+        $project      = \GP::$project->by_path( (string) $metadata['project_parent_slug'] . '/' . $textdomain );
+        if ( ! $project ) {
+            return new \WP_Error( 'wporg_project_not_found', 'The GlotPress project does not exist.' );
+        }
+
+        $latest   = $this->get_latest_wporg_version( $target_type, $textdomain );
+        $recorded = $this->get_recorded_source_version( $project );
+        if ( '' === $latest ) {
+            return [
+                'status'     => 'skipped',
+                'textdomain' => $textdomain,
+                'recorded'   => $recorded,
+                'message'    => 'WordPress.org did not return a latest release version.',
+            ];
+        }
+
+        if ( $this->project_has_active_originals( $project ) && '' !== $recorded && version_compare( $recorded, $latest, '>=' ) ) {
+            return [
+                'status'     => 'current',
+                'textdomain' => $textdomain,
+                'latest'     => $latest,
+                'recorded'   => $recorded,
+            ];
+        }
+
+        if ( $dry_run ) {
+            return [
+                'status'     => 'planned',
+                'textdomain' => $textdomain,
+                'latest'     => $latest,
+                'recorded'   => $recorded,
+            ];
+        }
+
+        $path = $this->download_wporg_stable_export( (string) $metadata['wporg_project_prefix'], $target_type, $textdomain, 'de_DE' );
+        if ( null === $path ) {
+            return [
+                'status'     => 'skipped',
+                'textdomain' => $textdomain,
+                'latest'     => $latest,
+                'recorded'   => $recorded,
+                'message'    => 'The latest WordPress.org stable export is unavailable or has no source strings.',
+            ];
+        }
+
+        $this->suppress_automation_hooks();
+        try {
+            $stats = $this->import_originals_file_stats( $project, $path );
+        } finally {
+            @unlink( $path );
+            $this->restore_automation_hooks();
+        }
+
+        if ( is_wp_error( $stats ) ) {
+            return $stats;
+        }
+
+        $this->record_source_version( $project, $latest );
+
+        return array_merge( [
+            'status'     => 'refreshed',
+            'textdomain' => $textdomain,
+            'latest'     => $latest,
+            'recorded'   => $recorded,
+        ], $stats );
+    }
+
+    /**
+     * Fetch WordPress.org plugin/theme information including release versions.
+     *
+     * @param string $target_type Target type: 'plugin' or 'theme'.
+     * @param string $textdomain  Plugin/theme slug.
+     * @return object|null Release information, or null when unavailable.
+     */
+    private function get_wporg_release_info( string $target_type, string $textdomain ): ?object {
+        $cache_key = $target_type . ':' . $textdomain;
+        if ( array_key_exists( $cache_key, $this->wporg_release_cache ) ) {
+            return $this->wporg_release_cache[ $cache_key ];
+        }
+
+        if ( 'theme' === $target_type ) {
+            if ( ! function_exists( 'themes_api' ) ) {
+                require_once ABSPATH . 'wp-admin/includes/theme.php';
+            }
+            $release = themes_api( 'theme_information', [
+                'slug'   => $textdomain,
+                'fields' => [ 'versions' => true ],
+            ] );
+        } else {
+            if ( ! function_exists( 'plugins_api' ) ) {
+                require_once ABSPATH . 'wp-admin/includes/plugin-install.php';
+            }
+            $release = plugins_api( 'plugin_information', [
+                'slug'   => $textdomain,
+                'fields' => [ 'versions' => true ],
+            ] );
+        }
+
+        $release = ( ! is_wp_error( $release ) && is_object( $release ) ) ? $release : null;
+
+        // Cache successes only so a transient API failure can be retried later in the request.
+        if ( null !== $release ) {
+            $this->wporg_release_cache[ $cache_key ] = $release;
+        }
+
+        return $release;
     }
 
     /**
@@ -1637,10 +1983,19 @@ class Translation_Generator {
     private function is_transient_provider_error( string $error_message ): bool {
         $transient_patterns = [
             '/HTTP 5\\d\\d/i',
+            // Timeouts and empty replies.
             '/cURL error 28/i',
             '/cURL error 52/i',
             '/Operation timed out/i',
             '/Empty reply from server/i',
+            // Connection-level failures, e.g. while the AI service restarts:
+            // 6 = could not resolve host, 7 = connection refused,
+            // 35 = TLS connect error, 56 = connection reset while receiving.
+            '/cURL error (?:6|7|35|56)\\b/i',
+            '/Failed to connect/i',
+            '/Couldn\'t connect to server/i',
+            '/Connection refused/i',
+            '/Connection reset/i',
         ];
 
         foreach ( $transient_patterns as $pattern ) {
@@ -1663,6 +2018,215 @@ class Translation_Generator {
             return null;
         }
         return \Meloniq\GpOpenaiTranslate\Translate::instance();
+    }
+
+    /**
+     * Publish an immutable add-on ZIP bound to the canonical GlotPress job.
+     *
+     * Traduttore replaces versionless ZIPs after translation changes. Canonical
+     * add-on jobs therefore return a versioned archive and matching receipt.
+     *
+     * @param \Required\Traduttore\ZipProvider $provider Built ZIP provider.
+     * @param array<string,mixed> $job Completed job identity.
+     * @param object $project GlotPress project used to export this package.
+     * @return string Published package URL.
+     */
+    private function attest_addon_package( \Required\Traduttore\ZipProvider $provider, array $job, object $project ): string {
+        $path = $provider->get_zip_path();
+        $url  = $provider->get_zip_url();
+        if ( ! str_starts_with( (string) $project->path, 'ultimatemultisite/' ) ) {
+            return $url;
+        }
+        $hash = is_file( $path ) ? hash_file( 'sha256', $path ) : false;
+        if ( ! is_string( $hash ) || ! preg_match( '/\A[a-f0-9]{64}\z/', $hash ) ) {
+            throw new \RuntimeException( 'Could not attest the local add-on package.' );
+        }
+        $filename = sprintf(
+            '%s-%s-%s.zip',
+            sanitize_file_name( (string) $job['textdomain'] ),
+            sanitize_file_name( (string) $job['version'] ),
+            sanitize_file_name( (string) $job['locale'] )
+        );
+        $separator = strrpos( $url, '/' );
+        if ( false === $separator ) {
+            throw new \RuntimeException( 'Could not determine the add-on package URL.' );
+        }
+        $archive_path = dirname( $path ) . DIRECTORY_SEPARATOR . $filename;
+        $archive_url  = substr( $url, 0, $separator + 1 ) . rawurlencode( $filename );
+        $receipt      = [
+            'schema'       => 2,
+            'job_id'       => (int) $job['id'],
+            'project_path' => (string) $project->path,
+            'textdomain'   => (string) $job['textdomain'],
+            'version'      => (string) $job['version'],
+            'locale'       => (string) $job['locale'],
+            'sha256'       => $hash,
+            'filename'     => $filename,
+        ];
+        $this->publish_immutable_addon_package( $path, $archive_path, $hash );
+        $this->publish_addon_package_receipt( $archive_path . '.job.json', $receipt );
+
+        return $archive_url;
+    }
+
+    /**
+     * Copy an archive to a version-bound name without replacing an existing one.
+     *
+     * @param string $source_path Mutable Traduttore archive path.
+     * @param string $archive_path Immutable archive destination.
+     * @param string $hash Expected SHA-256 hash.
+     * @return void
+     */
+    private function publish_immutable_addon_package( string $source_path, string $archive_path, string $hash ): void {
+        if ( is_file( $archive_path ) ) {
+            if ( hash_file( 'sha256', $archive_path ) !== $hash ) {
+                throw new \RuntimeException( 'A version-bound add-on package already exists with different bytes.' );
+            }
+            return;
+        }
+        $temporary = tempnam( dirname( $archive_path ), '.addon-package-' );
+        if ( false === $temporary ) {
+            throw new \RuntimeException( 'Could not stage the immutable add-on package.' );
+        }
+        try {
+            if ( ! copy( $source_path, $temporary ) || hash_file( 'sha256', $temporary ) !== $hash || ! chmod( $temporary, 0644 ) ) {
+                throw new \RuntimeException( 'Could not stage the immutable add-on package.' );
+            }
+            if ( ! link( $temporary, $archive_path ) && ! is_file( $archive_path ) ) {
+                throw new \RuntimeException( 'Could not publish the immutable add-on package.' );
+            }
+            if ( ! is_file( $archive_path ) || hash_file( 'sha256', $archive_path ) !== $hash ) {
+                throw new \RuntimeException( 'The version-bound add-on package does not match its source bytes.' );
+            }
+        } finally {
+            if ( is_file( $temporary ) ) {
+                unlink( $temporary );
+            }
+        }
+    }
+
+    /**
+     * Publish one immutable receipt or verify the existing receipt identity.
+     *
+     * @param string              $path Receipt destination.
+     * @param array<string,mixed> $receipt Expected receipt fields.
+     * @return void
+     */
+    private function publish_addon_package_receipt( string $path, array $receipt ): void {
+        $existing = $this->read_addon_package_receipt( $path );
+        if ( is_array( $existing ) ) {
+            if ( ! $this->matches_addon_package_receipt( $existing, $receipt ) ) {
+                throw new \RuntimeException( 'A version-bound add-on package receipt already exists with different provenance.' );
+            }
+            return;
+        }
+        $temporary = tempnam( dirname( $path ), '.addon-job-' );
+        if ( false === $temporary ) {
+            throw new \RuntimeException( 'Could not stage the add-on package receipt.' );
+        }
+        try {
+            $encoded = wp_json_encode( $receipt );
+            if ( ! is_string( $encoded ) || false === file_put_contents( $temporary, $encoded . "\n" ) || ! chmod( $temporary, 0644 ) ) {
+                throw new \RuntimeException( 'Could not stage the add-on package receipt.' );
+            }
+            if ( ! link( $temporary, $path ) && ! is_file( $path ) ) {
+                throw new \RuntimeException( 'Could not publish the add-on package receipt.' );
+            }
+            $published = $this->read_addon_package_receipt( $path );
+            if ( ! is_array( $published ) || ! $this->matches_addon_package_receipt( $published, $receipt ) ) {
+                throw new \RuntimeException( 'The version-bound add-on package receipt does not match its provenance.' );
+            }
+        } finally {
+            if ( is_file( $temporary ) ) {
+                unlink( $temporary );
+            }
+        }
+    }
+
+    /**
+     * Read a receipt without treating malformed data as provenance.
+     *
+     * @param string $path Receipt path.
+     * @return array<string,mixed>|null
+     */
+    private function read_addon_package_receipt( string $path ): ?array {
+        if ( ! is_file( $path ) ) {
+            return null;
+        }
+        $decoded = json_decode( (string) file_get_contents( $path ), true );
+
+        return is_array( $decoded ) ? $decoded : null;
+    }
+
+    /**
+     * Compare the complete expected receipt identity without accepting extras.
+     *
+     * @param array<string,mixed> $actual Actual receipt.
+     * @param array<string,mixed> $expected Expected receipt.
+     * @return bool Whether the receipt proves the expected package identity.
+     */
+    private function matches_addon_package_receipt( array $actual, array $expected ): bool {
+        return $actual === $expected;
+    }
+
+    /**
+     * Recover a legacy package only when its existing receipt matches its bytes.
+     * Never bind regenerated mutable output to a different completed job.
+     *
+     * @param string $path Generated local ZIP path.
+     * @param string $url Public ZIP URL.
+     * @param \GP_Translation_Set $set Exported GlotPress translation set.
+     * @param \Required\Traduttore\Project $project Canonical project decorator.
+     */
+    public function attest_regenerated_addon_package(
+        string $path,
+        string $url,
+        \GP_Translation_Set $set,
+        \Required\Traduttore\Project $project
+    ): void {
+        $source = $project->get_project();
+        $slug   = $project->get_slug();
+        if ( ! preg_match( '/\Aultimate-multisite-[a-z0-9-]+\z/', $slug )
+            || (string) $source->path !== 'ultimatemultisite/' . $slug
+            || (int) $set->project_id !== (int) $source->id ) {
+            return;
+        }
+        $locale = \GP_Locales::by_slug( $set->locale );
+        if ( ! $locale || ! is_string( $locale->wp_locale ) ) {
+            return;
+        }
+        $provider = new \Required\Traduttore\ZipProvider( $set );
+        if ( $provider->get_zip_path() !== $path ) {
+            return;
+        }
+        $receipt = $this->read_addon_package_receipt( $path . '.job.json' );
+        $hash    = is_file( $path ) ? hash_file( 'sha256', $path ) : false;
+        if ( ! is_array( $receipt ) || 1 !== (int) ( $receipt['schema'] ?? 0 ) || ! is_string( $hash )
+            || ! isset( $receipt['sha256'], $receipt['job_id'], $receipt['project_path'], $receipt['textdomain'], $receipt['version'], $receipt['locale'] )
+            || $hash !== $receipt['sha256'] || (string) $source->path !== $receipt['project_path']
+            || $slug !== $receipt['textdomain'] || $locale->wp_locale !== $receipt['locale'] ) {
+            return;
+        }
+        $job = Translation_Queue::instance()->get_job_by_id( (int) $receipt['job_id'] );
+        if ( ! $job || 'completed' !== $job['status'] || 'plugin' !== $job['target_type']
+            || $slug !== $job['textdomain'] || $receipt['version'] !== $job['version']
+            || $locale->wp_locale !== $job['locale'] || $url !== $job['package_url'] ) {
+            return;
+        }
+        try {
+            $archive_url = $this->attest_addon_package( $provider, $job, $source );
+        } catch ( \RuntimeException $e ) {
+            error_log( 'Gratis AI Translations Server could not safely recover legacy add-on package job ' . (int) $job['id'] . ': ' . $e->getMessage() );
+            return;
+        }
+        global $wpdb;
+        $wpdb->update(
+            $wpdb->base_prefix . 'gratis_ai_translation_jobs',
+            [ 'package_url' => $archive_url ],
+            [ 'id' => (int) $job['id'], 'status' => 'completed', 'package_url' => $url ],
+            [ '%s' ],
+            [ '%d', '%s', '%s' ]
+        );
     }
 
     /**
@@ -1720,53 +2284,58 @@ class Translation_Generator {
     }
 
     /**
-     * Import POT file from plugin.
+     * Import a complete originals file (POT or full PO export) into a project.
+     *
+     * Translations are stripped first: import_for_project() would otherwise
+     * create translations and skip untranslated entries. The file must contain
+     * every original because import_for_project() obsoletes absent ones.
      *
      * @since 1.0.0
-     * @param object $project     GlotPress project.
-     * @param string $target_type Target type: 'plugin' or 'theme'.
-     * @param string $textdomain  Plugin/theme textdomain or slug.
-     * @param string $version     Plugin/theme version.
+     * @param object $project GlotPress project.
+     * @param string $path    POT/PO file path.
      * @return bool True on success.
      */
-    private function import_pot_file( object $project, string $target_type, string $textdomain, string $version ): bool {
+    private function import_originals_file( object $project, string $path ): bool {
+        return ! is_wp_error( $this->import_originals_file_stats( $project, $path ) );
+    }
+
+    /**
+     * Import a complete originals file and return GlotPress import statistics.
+     *
+     * @param object $project GlotPress project.
+     * @param string $path    POT/PO file path.
+     * @return array{added:int,existing:int,fuzzied:int,obsoleted:int}|\WP_Error Import statistics or an error.
+     */
+    private function import_originals_file_stats( object $project, string $path ): array|\WP_Error {
         global $wpdb;
 
-        $target_type = $this->normalize_target_type( $target_type );
-
-        // Check if the project already has active originals. If so, skip
-        // re-importing the POT. The fallback POT sources (translated POs from
-        // wp.org) only contain translated entries — re-importing them marks
-        // untranslated originals as obsolete, which is data loss. The originals
-        // from the first import are the correct baseline.
-        $existing_count = (int) $wpdb->get_var( $wpdb->prepare(
-            "SELECT COUNT(*) FROM {$wpdb->gp_originals} WHERE project_id = %d AND status = '+active'",
-            $project->id
-        ) );
-
-        if ( $existing_count > 0 ) {
-            return true; // Originals already exist — no re-import needed.
-        }
-
-        // New project — import originals from the best available POT source.
-        $pot_content = $this->download_source_pot( $target_type, $textdomain, $version );
-
-        if ( ! $pot_content ) {
-            return false;
+        if ( ! class_exists( 'PO' ) ) {
+            require_once ABSPATH . WPINC . '/pomo/po.php';
         }
 
         $po = new \PO();
-        $po->import_from_file( $pot_content );
+        if ( ! $po->import_from_file( $path ) || empty( $po->entries ) ) {
+            return new \WP_Error( 'source_import_invalid', 'The downloaded source file is empty or invalid.' );
+        }
 
-        $originals_for_import          = new \PO();
-        $originals_for_import->entries = $po->entries;
+        $originals_for_import = new \PO();
+        foreach ( $po->entries as $key => $entry ) {
+            $original                              = clone $entry;
+            $original->translations                = [];
+            $originals_for_import->entries[ $key ] = $original;
+        }
 
         $stats = \GP::$original->import_for_project( $project, $originals_for_import );
 
         // import_for_project returns [$added, $existing, $fuzzied, $obsoleted, $error].
         // Success if any strings were added or existing ones found.
         if ( is_array( $stats ) && ( $stats[0] > 0 || $stats[1] > 0 ) ) {
-            return true;
+            return [
+                'added'     => (int) $stats[0],
+                'existing'  => (int) $stats[1],
+                'fuzzied'   => (int) $stats[2],
+                'obsoleted' => (int) $stats[3],
+            ];
         }
 
         $new_count = (int) $wpdb->get_var( $wpdb->prepare(
@@ -1774,18 +2343,20 @@ class Translation_Generator {
             $project->id
         ) );
 
-        return $new_count > 0;
+        if ( $new_count > 0 ) {
+            return [
+                'added'     => 0,
+                'existing'  => 0,
+                'fuzzied'   => 0,
+                'obsoleted' => 0,
+            ];
+        }
+
+        return new \WP_Error( 'source_import_failed', 'GlotPress did not retain any active source strings.' );
     }
 
     /**
-     * Import existing human translations from wordpress.org into GlotPress.
-     *
-     * Delegates to gp-openai-translate's Automation::import_wporg_translations()
-     * when available (shared implementation). Falls back to a local implementation
-     * if gp-openai-translate is not active.
-     *
-     * Also replaces AI-translated strings (user_id = 0) with human translations
-     * when they become available on wordpress.org.
+     * Import missing human translations from an exact WordPress.org release.
      *
      * Silently no-ops if the plugin isn't on wordpress.org or has no
      * translations for the requested locale.
@@ -1795,23 +2366,13 @@ class Translation_Generator {
      * @param object $translation_set GlotPress translation set.
      * @param string $target_type     Target type: 'plugin' or 'theme'.
      * @param string $textdomain      Plugin/theme textdomain or slug.
+     * @param string $version         Requested plugin/theme version.
      * @param string $locale          WordPress locale (e.g. 'fr_FR').
      * @return void
      */
-    private function import_human_translations( object $project, object $translation_set, string $target_type, string $textdomain, string $locale ): void {
+    private function import_human_translations( object $project, object $translation_set, string $target_type, string $textdomain, string $version, string $locale ): void {
         $target_type = $this->normalize_target_type( $target_type );
-
-        // Use the shared implementation from gp-openai-translate when available.
-        if ( 'plugin' === $target_type && class_exists( '\Meloniq\GpOpenaiTranslate\Automation' ) ) {
-            // First replace any existing AI translations with human ones.
-            \Meloniq\GpOpenaiTranslate\Automation::replace_ai_with_human( $project, $translation_set, $textdomain, $locale );
-            // Then import any remaining new human translations.
-            \Meloniq\GpOpenaiTranslate\Automation::import_wporg_translations( $project, $translation_set, $textdomain, $locale );
-            return;
-        }
-
-        // Fallback: direct implementation if gp-openai-translate is not active.
-        $this->import_human_translations_fallback( $project, $translation_set, $target_type, $textdomain, $locale );
+        $this->import_human_translations_fallback( $project, $translation_set, $target_type, $textdomain, $version, $locale );
     }
 
     /**
@@ -1822,10 +2383,11 @@ class Translation_Generator {
      * @param object $translation_set GlotPress translation set.
      * @param string $target_type     Target type: 'plugin' or 'theme'.
      * @param string $textdomain      Plugin/theme textdomain or slug.
+     * @param string $version         Requested plugin/theme version.
      * @param string $locale          WordPress locale (e.g. 'fr_FR').
      * @return void
      */
-    private function import_human_translations_fallback( object $project, object $translation_set, string $target_type, string $textdomain, string $locale ): void {
+    private function import_human_translations_fallback( object $project, object $translation_set, string $target_type, string $textdomain, string $version, string $locale ): void {
         $metadata = self::resolve_target_metadata( $target_type, $textdomain );
         if ( ! $metadata || 'core' === $metadata['target_type'] ) {
             return;
@@ -1837,14 +2399,16 @@ class Translation_Generator {
         }
 
         $api_type = (string) $metadata['wporg_translation_type'];
-        $api      = translations_api( $api_type, [ 'slug' => $textdomain ] );
+        $api      = translations_api( $api_type, [ 'slug' => $textdomain, 'version' => $version ] );
         if ( is_wp_error( $api ) || empty( $api['translations'] ) ) {
             return;
         }
 
         $package_url = null;
         foreach ( $api['translations'] as $entry ) {
-            if ( ( $entry['language'] ?? '' ) === $locale && ! empty( $entry['package'] ) ) {
+            if ( ( $entry['language'] ?? '' ) === $locale
+                && ( $entry['version'] ?? '' ) === $version
+                && ! empty( $entry['package'] ) ) {
                 $package_url = $entry['package'];
                 break;
             }
@@ -1901,238 +2465,27 @@ class Translation_Generator {
 
         $imported = 0;
         foreach ( $po->entries as $entry ) {
-            if ( empty( $entry->translations[0] ) ) {
+            if ( empty( $entry->translations ) ) {
                 continue;
             }
 
-            $original = \GP::$original->find_one( [
-                'project_id' => $project->id,
-                'singular'   => $entry->singular,
-                'status'     => '+active',
-            ] );
+            $original = \GP::$original->by_project_id_and_entry( $project->id, $entry, '+active' );
 
             if ( ! $original ) {
                 continue;
             }
 
-            $existing = \GP::$translation->find_one( [
-                'original_id'        => $original->id,
-                'translation_set_id' => $translation_set->id,
-                'status'             => 'current',
-            ] );
-
-            if ( $existing ) {
-                continue;
-            }
-
-            $data = [
-                'original_id'        => $original->id,
-                'translation_set_id' => $translation_set->id,
-                'translation_0'      => $entry->translations[0],
-                'status'             => 'current',
-            ];
-
-            if ( ! empty( $entry->translations[1] ) ) {
-                $data['translation_1'] = $entry->translations[1];
-            }
-
-            \GP::$translation->create( $data );
-            $imported++;
-        }
-    }
-
-    /**
-     * Download plugin/theme POT file from wordpress.org or local source.
-     *
-     * @since 1.0.0
-     * @param string $target_type Target type: 'plugin' or 'theme'.
-     * @param string $textdomain  Plugin/theme textdomain or slug.
-     * @param string $version     Plugin/theme version.
-     * @return string|null POT file path or null.
-     */
-    private function download_source_pot( string $target_type, string $textdomain, string $version ): ?string {
-        $metadata = self::resolve_target_metadata( $target_type, $textdomain, $version );
-        if ( ! $metadata || 'core' === $metadata['target_type'] ) {
-            return null;
-        }
-
-        $target_type = (string) $metadata['target_type'];
-        $textdomain  = (string) $metadata['textdomain'];
-
-        // 1. Check local plugin/theme directory first (handles non-wordpress.org targets).
-        $local_pot = $this->find_local_pot( $target_type, $textdomain );
-        if ( $local_pot ) {
-            return $local_pot;
-        }
-
-        // 2. Try wordpress.org SVN for plugins.
-        if ( 'plugin' === $target_type ) {
-            $url      = "https://plugins.svn.wordpress.org/{$textdomain}/trunk/{$textdomain}.pot";
-            $response = wp_remote_get( $url, [ 'timeout' => 30 ] );
-
-            if ( ! is_wp_error( $response ) && wp_remote_retrieve_response_code( $response ) === 200 ) {
-                $content = wp_remote_retrieve_body( $response );
-
-                if ( ! empty( $content ) ) {
-                    $temp_file = get_temp_dir() . $textdomain . '-' . $version . '.pot';
-                    file_put_contents( $temp_file, $content );
-                    return $temp_file;
-                }
+            if ( Human_Translations::import_entry( $original, $translation_set, $entry ) ) {
+                $imported++;
             }
         }
-
-        // 3. Try wordpress.org translation export API (PO format has all source strings).
-        $project_prefix = (string) $metadata['wporg_project_prefix'];
-        $export_url     = "https://translate.wordpress.org/projects/{$project_prefix}/{$textdomain}/stable/en/default/export-translations/?format=po";
-        $response   = wp_remote_get( $export_url, [ 'timeout' => 30 ] );
-
-        if ( ! is_wp_error( $response ) && wp_remote_retrieve_response_code( $response ) === 200 ) {
-            $content = wp_remote_retrieve_body( $response );
-
-            if ( ! empty( $content ) && strpos( $content, 'msgid' ) !== false ) {
-                $temp_file = get_temp_dir() . $textdomain . '-' . $version . '.pot';
-                file_put_contents( $temp_file, $content );
-                return $temp_file;
-            }
-        }
-
-        // 4. Download an existing translation PO from wp.org. Any locale's PO
-        //    contains all msgids (source strings) — works as a POT substitute
-        //    even though the msgstr values are non-empty. GlotPress
-        //    import_for_project reads only the entries' singular/plural/context.
-        $translation_po = $this->download_wporg_translation_po( $target_type, $textdomain, $version );
-        if ( $translation_po ) {
-            return $translation_po;
-        }
-
-        // 5. Fallback: generate POT from local plugin source using wp i18n make-pot.
-        return $this->generate_pot_from_source( $target_type, $textdomain, $version );
-    }
-
-    /**
-     * Download translation PO files from wp.org and merge them into a complete POT.
-     *
-     * Individual PO downloads only contain translated entries. To get the full
-     * set of source strings (including untranslated ones), this method downloads
-     * multiple POs from different locales and merges their unique msgids.
-     *
-     * @since 1.1.2
-     * @param string $target_type Target type: 'plugin' or 'theme'.
-     * @param string $textdomain  Plugin/theme textdomain or slug.
-     * @param string $version     Plugin/theme version.
-     * @return string|null Path to merged PO/POT file, or null on failure.
-     */
-    private function download_wporg_translation_po( string $target_type, string $textdomain, string $version ): ?string {
-        $metadata = self::resolve_target_metadata( $target_type, $textdomain, $version );
-        if ( ! $metadata || 'core' === $metadata['target_type'] ) {
-            return null;
-        }
-
-        $textdomain = (string) $metadata['textdomain'];
-
-        // Use WordPress core's translations_api() to get available translations.
-        if ( ! function_exists( 'translations_api' ) ) {
-            require_once ABSPATH . 'wp-admin/includes/translation-install.php';
-        }
-
-        $api_type = (string) $metadata['wporg_translation_type'];
-        $api      = translations_api( $api_type, [ 'slug' => $textdomain, 'version' => $version ] );
-        if ( is_wp_error( $api ) || empty( $api['translations'] ) ) {
-            return null;
-        }
-
-        $translations = $api['translations'];
-
-        if ( ! class_exists( 'PO' ) ) {
-            require_once ABSPATH . WPINC . '/pomo/po.php';
-        }
-
-        // Download up to 3 POs from different locales and merge their entries.
-        // Each PO only contains translated strings, so a single PO may be
-        // incomplete. Merging entries from multiple locales maximises coverage
-        // of the original string set.
-        $merged_entries = []; // keyed by singular to deduplicate
-        $any_success    = false;
-
-        foreach ( array_slice( $translations, 0, 3 ) as $entry ) {
-            if ( empty( $entry['package'] ) ) {
-                continue;
-            }
-
-            $zip_response = wp_remote_get( $entry['package'], [ 'timeout' => 30 ] );
-            if ( is_wp_error( $zip_response ) || wp_remote_retrieve_response_code( $zip_response ) !== 200 ) {
-                continue;
-            }
-
-            $zip_body = wp_remote_retrieve_body( $zip_response );
-            if ( empty( $zip_body ) ) {
-                continue;
-            }
-
-            $tmp_zip = get_temp_dir() . $textdomain . '-source.zip';
-            file_put_contents( $tmp_zip, $zip_body );
-
-            $zip = new \ZipArchive();
-            if ( $zip->open( $tmp_zip ) !== true ) {
-                @unlink( $tmp_zip );
-                continue;
-            }
-
-            $po_content = null;
-            for ( $i = 0; $i < $zip->numFiles; $i++ ) {
-                $name = $zip->getNameIndex( $i );
-                if ( substr( $name, -3 ) === '.po' ) {
-                    $po_content = $zip->getFromIndex( $i );
-                    break;
-                }
-            }
-            $zip->close();
-            @unlink( $tmp_zip );
-
-            if ( empty( $po_content ) || strpos( $po_content, 'msgid' ) === false ) {
-                continue;
-            }
-
-            $tmp_po = get_temp_dir() . $textdomain . '-source-merge.po';
-            file_put_contents( $tmp_po, $po_content );
-
-            $po = new \PO();
-            if ( $po->import_from_file( $tmp_po ) ) {
-                $any_success = true;
-                foreach ( $po->entries as $po_entry ) {
-                    // Use singular + context as the dedup key.
-                    $key = $po_entry->singular . chr(4) . ( $po_entry->context ?? '' );
-                    if ( ! isset( $merged_entries[ $key ] ) ) {
-                        // Store as a POT entry (clear translations so GlotPress
-                        // treats them as untranslated originals).
-                        $pot_entry               = clone $po_entry;
-                        $pot_entry->translations  = [];
-                        $merged_entries[ $key ]   = $pot_entry;
-                    }
-                }
-            }
-            @unlink( $tmp_po );
-        }
-
-        if ( ! $any_success || empty( $merged_entries ) ) {
-            return null;
-        }
-
-        // Build a merged PO object and write it out.
-        $merged_po          = new \PO();
-        $merged_po->entries = array_values( $merged_entries );
-
-        $temp_file = get_temp_dir() . $textdomain . '-' . $version . '.pot';
-        $merged_po->export_to_file( $temp_file );
-
-        return $temp_file;
     }
 
     /**
      * Generate a POT file from local plugin/theme source using wp i18n make-pot.
      *
-     * This is the fallback when no .pot file exists in the plugin directory
-     * and none can be downloaded from wordpress.org SVN.
+     * This is the fallback for non-WordPress.org targets that are installed
+     * locally without a bundled .pot file.
      *
      * @since 1.1.1
      * @param string $target_type Target type: 'plugin' or 'theme'.
@@ -2146,11 +2499,14 @@ class Translation_Generator {
             ? $this->get_theme_directory( $textdomain )
             : WP_PLUGIN_DIR . '/' . $textdomain;
 
-        if ( ! is_dir( $source_dir ) ) {
+        if ( ! is_dir( $source_dir ) || ! function_exists( 'exec' ) ) {
             return null;
         }
 
-        $temp_file = get_temp_dir() . $textdomain . '-' . $version . '.pot';
+        $temp_file = $this->temp_file( 'gratis-ai-' . $textdomain . '-' . $version . '.pot' );
+        if ( ! $temp_file ) {
+            return null;
+        }
 
         // Use WP-CLI's i18n make-pot command.
         $wp_cli = $this->find_wp_cli();
@@ -2192,7 +2548,7 @@ class Translation_Generator {
         ];
 
         // Check if wp is in PATH.
-        $which = trim( (string) shell_exec( 'which wp 2>/dev/null' ) );
+        $which = function_exists( 'shell_exec' ) ? trim( (string) shell_exec( 'which wp 2>/dev/null' ) ) : '';
         if ( ! empty( $which ) && is_executable( $which ) ) {
             return $which;
         }
@@ -2309,12 +2665,608 @@ class Translation_Generator {
     }
 
     /**
+     * Translate singulars together and plural originals with every required form.
+     * Do not save any partial response from a malformed batch.
+     *
+     * @return array<int,string|array<int,string>>|\WP_Error
+     */
+    private function translate_originals( object $translator, array $batch, object $locale, int $project_id ) {
+        $singulars = [];
+        $contexts = [];
+        $ids = [];
+        foreach ( $batch as $index => $original ) {
+            if ( ! $original->plural ) {
+                $singulars[ $index ] = $original->singular;
+                $contexts[]          = $original->context;
+                $ids[]               = $original->id;
+            }
+        }
+
+        $result = [];
+        if ( $singulars ) {
+            $translated = $this->translate_batch_with_split( $translator, (string) $locale->slug, array_values( $singulars ), $contexts, $ids, $project_id );
+            if ( is_wp_error( $translated ) ) {
+                return $translated;
+            }
+            if ( ! is_array( $translated ) || count( $translated ) !== count( $singulars ) ) {
+                return new \WP_Error( 'invalid_singular_batch', 'The provider returned an incomplete singular batch.' );
+            }
+            foreach ( array_keys( $singulars ) as $offset => $index ) {
+                // Items rejected by repair_invalid_batch_items() arrive as ''. Keep the
+                // position but leave the string untranslated (save_translations() skips
+                // empty values) so one bad item cannot fail the whole job.
+                $result[ $index ] = isset( $translated[ $offset ] ) && is_string( $translated[ $offset ] ) && '' !== trim( $translated[ $offset ] )
+                    ? $translated[ $offset ]
+                    : '';
+            }
+        }
+
+        $nplurals = (int) $locale->nplurals;
+        foreach ( $batch as $index => $original ) {
+            if ( ! $original->plural ) {
+                continue;
+            }
+            if ( $nplurals < 1 || $nplurals > 6 || ! method_exists( $translator, 'translate_plural' ) ) {
+                return new \WP_Error( 'plural_provider_unavailable', 'This provider cannot translate all required plural forms.' );
+            }
+            $context = trim( (string) $original->context . ' ' . (string) $original->comment );
+            // When a form serves n=1 and other numbers (bs "1, 21, 31"; fr/fa "0, 1") but the
+            // singular source lacks the plural's placeholders ("day" vs "%s days"), translators
+            // keep the plural's placeholders in that shared form ("%s dan"). validate_plural_forms()
+            // already checks shared forms against the plural source; tell the model explicitly.
+            if ( ! self::placeholders_match( $original->singular, $original->plural ) ) {
+                $shared = [];
+                for ( $form_index = 0; $form_index < $nplurals; $form_index++ ) {
+                    $examples = $locale->numbers_for_index( $form_index );
+                    if ( in_array( 1, $examples, true ) && count( $examples ) > 1 ) {
+                        $shared[] = sprintf( 'form%d (used for %s)', $form_index, implode( ', ', array_slice( $examples, 0, 3 ) ) );
+                    }
+                }
+                if ( $shared ) {
+                    $context = trim( $context . ' ' . sprintf(
+                        'In this locale %s also covers numbers other than 1, so it must keep every placeholder from the plural source (%s), e.g. "%%s days" -> a form containing %%s. Still inflect each form grammatically for its own example numbers; forms usually differ.',
+                        implode( ' and ', $shared ),
+                        $original->plural
+                    ) );
+                }
+            }
+            $forms = null;
+            for ( $attempt = 1; $attempt <= self::PLURAL_ATTEMPTS; $attempt++ ) {
+                $forms = $translator->translate_plural(
+                    $original->singular, $original->plural, $locale->slug, $nplurals,
+                    $context, (int) $original->id, $project_id
+                );
+                $forms = $this->validate_plural_forms( $forms, $original, $locale, $nplurals );
+                // Only malformed model output is worth another attempt.
+                if ( ! is_wp_error( $forms )
+                    || ! in_array( $forms->get_error_code(), [ 'superdav_invalid_plural', 'invalid_plural_forms', 'invalid_plural_placeholders' ], true )
+                ) {
+                    break;
+                }
+            }
+            if ( is_wp_error( $forms ) ) {
+                return $forms;
+            }
+            $result[ $index ] = $forms;
+        }
+
+        ksort( $result );
+        return array_values( $result );
+    }
+
+    /**
+     * Validate provider plural output against the locale's required forms.
+     *
+     * @param mixed  $forms    Provider result.
+     * @param object $original GlotPress original with singular/plural.
+     * @param object $locale   GP_Locale.
+     * @param int    $nplurals Required form count.
+     * @return array<int,string>|\WP_Error Complete forms or error.
+     */
+    private function validate_plural_forms( $forms, object $original, object $locale, int $nplurals ) {
+        if ( is_wp_error( $forms ) ) {
+            return $forms;
+        }
+        if ( ! is_array( $forms ) || array_keys( $forms ) !== range( 0, $nplurals - 1 ) ) {
+            return new \WP_Error( 'invalid_plural_forms', 'The provider returned an incomplete plural translation.' );
+        }
+        foreach ( $forms as $form_index => $form ) {
+            if ( ! is_string( $form ) || '' === trim( $form ) ) {
+                return new \WP_Error( 'invalid_plural_placeholders', 'A plural form is empty or changes source placeholders.' );
+            }
+            // Every form may use the plural source's placeholders: _n() callers always pass
+            // the arguments the plural needs, so "Show %d more" renders "1" for n=1. A form
+            // used only for n=1 may alternatively match the singular ("Show 1 more").
+            // Any form used for exactly one number (Arabic n=0, n=1 and n=2) may spell
+            // that number out and drop the count placeholder ("لم يفشل أي نقل").
+            $numbers = $locale->numbers_for_index( $form_index );
+            $valid = self::placeholders_match( $original->plural, $form )
+                || ( [ 1 ] === $numbers && self::placeholders_match( $original->singular, $form ) )
+                || ( 1 === count( $numbers ) && self::placeholders_match_without_count( $original->plural, $form ) );
+            if ( ! $valid ) {
+                return new \WP_Error( 'invalid_plural_placeholders', 'A plural form is empty or changes source placeholders.' );
+            }
+        }
+
+        return $forms;
+    }
+
+    /**
+     * Translate a singular batch, halving it when the model returns a short or
+     * malformed response instead of failing the whole job.
+     *
+     * Order is preserved: each half is translated independently and the results
+     * are concatenated. A one-string batch is retried once. Depth is bounded by
+     * MAX_BATCH_SPLIT_DEPTH so a persistently failing provider still fails fast.
+     *
+     * @param object   $translator   Translator exposing translate_batch().
+     * @param string   $gp_locale    GlotPress locale slug.
+     * @param string[] $strings      Source strings.
+     * @param array    $contexts     Contexts aligned with $strings.
+     * @param array    $original_ids Original IDs aligned with $strings.
+     * @param int      $project_id   GlotPress project ID.
+     * @param int      $depth        Current split depth.
+     * @return array<int,string>|\WP_Error Ordered translations or error.
+     */
+    private function translate_batch_with_split(
+        object $translator,
+        string $gp_locale,
+        array $strings,
+        array $contexts,
+        array $original_ids,
+        int $project_id,
+        int $depth = 0
+    ) {
+        $strings      = array_values( $strings );
+        $contexts     = array_values( $contexts );
+        $original_ids = array_values( $original_ids );
+        $count        = count( $strings );
+
+        $translated = $translator->translate_batch( $gp_locale, $strings, $contexts, $original_ids, $project_id );
+        if ( ! is_wp_error( $translated ) && is_array( $translated ) && count( $translated ) === $count ) {
+            return $this->repair_invalid_batch_items( $translator, $gp_locale, $strings, $contexts, $original_ids, $project_id, array_values( $translated ) );
+        }
+
+        if ( is_wp_error( $translated ) && ! in_array( $translated->get_error_code(), self::SPLITTABLE_BATCH_ERROR_CODES, true ) ) {
+            return $translated;
+        }
+
+        $error = is_wp_error( $translated )
+            ? $translated
+            : new \WP_Error(
+                'translation_count_mismatch',
+                sprintf(
+                    'Translation provider returned %d translations for %d source strings.',
+                    is_array( $translated ) ? count( $translated ) : 0,
+                    $count
+                )
+            );
+
+        if ( $depth >= self::MAX_BATCH_SPLIT_DEPTH ) {
+            return $error;
+        }
+
+        if ( $count <= 1 ) {
+            // Retry a single string once; it cannot be split further.
+            return $this->translate_batch_with_split( $translator, $gp_locale, $strings, $contexts, $original_ids, $project_id, self::MAX_BATCH_SPLIT_DEPTH );
+        }
+
+        $middle = intdiv( $count, 2 );
+        $merged = [];
+        foreach ( [ [ 0, $middle ], [ $middle, $count - $middle ] ] as [ $offset, $length ] ) {
+            $part = $this->translate_batch_with_split(
+                $translator,
+                $gp_locale,
+                array_slice( $strings, $offset, $length ),
+                array_slice( $contexts, $offset, $length ),
+                array_slice( $original_ids, $offset, $length ),
+                $project_id,
+                $depth + 1
+            );
+            if ( is_wp_error( $part ) ) {
+                return $part;
+            }
+            $merged = array_merge( $merged, $part );
+        }
+
+        return $merged;
+    }
+
+    /**
+     * Validate each item of a count-matched batch and re-request invalid ones.
+     *
+     * Providers occasionally reorder items, echo the English source, or leak a
+     * neighbour's placeholders. Invalid items are retried individually; items
+     * that remain invalid are returned as '' so they stay untranslated instead
+     * of being saved.
+     *
+     * @param object   $translator   Translator exposing translate_batch().
+     * @param string   $gp_locale    GlotPress locale slug.
+     * @param string[] $strings      Source strings.
+     * @param array    $contexts     Contexts aligned with $strings.
+     * @param array    $original_ids Original IDs aligned with $strings.
+     * @param int      $project_id   GlotPress project ID.
+     * @param array    $translated   Provider results aligned with $strings.
+     * @return array<int,string> Validated translations ('' for rejected items).
+     */
+    private function repair_invalid_batch_items(
+        object $translator,
+        string $gp_locale,
+        array $strings,
+        array $contexts,
+        array $original_ids,
+        int $project_id,
+        array $translated
+    ): array {
+        foreach ( $translated as $index => $translation ) {
+            if ( self::is_valid_batch_translation( (string) $strings[ $index ], $translation, $gp_locale ) ) {
+                continue;
+            }
+
+            $retry = $translator->translate_batch(
+                $gp_locale,
+                [ $strings[ $index ] ],
+                [ $contexts[ $index ] ?? '' ],
+                [ $original_ids[ $index ] ?? 0 ],
+                $project_id
+            );
+            $candidate = ( ! is_wp_error( $retry ) && is_array( $retry ) && 1 === count( $retry ) ) ? reset( $retry ) : null;
+
+            $translated[ $index ] = self::is_valid_batch_translation( (string) $strings[ $index ], $candidate, $gp_locale )
+                ? $candidate
+                : '';
+        }
+
+        return $translated;
+    }
+
+    /**
+     * Whether a single-string translation is safe to save.
+     *
+     * @param string $source    Source string.
+     * @param mixed  $candidate Provider result.
+     * @param string $gp_locale GlotPress locale slug.
+     * @return bool True when non-empty, placeholder-equivalent, and not an English echo.
+     */
+    private static function is_valid_batch_translation( string $source, $candidate, string $gp_locale ): bool {
+        if ( ! is_string( $candidate ) || '' === trim( $candidate ) || ! self::placeholders_match( $source, $candidate ) ) {
+            return false;
+        }
+
+        // An unchanged English sentence is an untranslated echo. Proper names
+        // ("London Borough of Barnet", "AWS Secret Access Key"), URLs, emails and
+        // CSS classes are legitimately unchanged.
+        if ( ! str_starts_with( $gp_locale, 'en' ) && trim( $candidate ) === trim( $source )
+            && self::looks_like_english_sentence( $source ) ) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether text reads as an English sentence: at least three whitespace-separated
+     * plain lowercase words of 3+ letters (optionally ending in punctuation).
+     *
+     * @param string $source Source string.
+     * @return bool True for sentences such as "Please try again.", false for names, URLs, emails.
+     */
+    private static function looks_like_english_sentence( string $source ): bool {
+        $words = 0;
+        foreach ( preg_split( '/\s+/u', trim( wp_strip_all_tags( $source ) ) ) ?: [] as $token ) {
+            if ( preg_match( '/\A[a-z]{3,}[.,;:!?]?\z/', $token ) ) {
+                $words++;
+            }
+        }
+
+        return $words >= 3;
+    }
+
+    /**
+     * Compare the printf placeholders without requiring their order in a sentence.
+     *
+     * The space flag is excluded so literal percentages ("20% on", "49% of")
+     * are not mistaken for "% o" conversions.
+     */
+    private static function placeholders_match( string $source, string $translated ): bool {
+        $pattern = '/(?<!%)%(?!%)(?:[1-9][0-9]*\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[bcdeEfFgGosuxX]/';
+        preg_match_all( $pattern, $source, $source_matches );
+        preg_match_all( $pattern, $translated, $translated_matches );
+        $expected = $source_matches[0];
+        $actual   = $translated_matches[0];
+        sort( $expected );
+        sort( $actual );
+        return $expected === $actual;
+    }
+
+    /**
+     * Accept a fixed-number plural form that omits exactly one count placeholder.
+     *
+     * Only safe for sprintf(): the omitted placeholder is the source's only one,
+     * or every source placeholder is positional ("%1$d"), so the remaining
+     * arguments keep their meaning.
+     */
+    private static function placeholders_match_without_count( string $source, string $translated ): bool {
+        $pattern = '/(?<!%)%(?!%)(?:[1-9][0-9]*\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[bcdeEfFgGosuxX]/';
+        preg_match_all( $pattern, $source, $source_matches );
+        preg_match_all( $pattern, $translated, $translated_matches );
+        $expected = $source_matches[0];
+        $actual   = $translated_matches[0];
+        if ( count( $actual ) + 1 !== count( $expected ) ) {
+            return false;
+        }
+        if ( count( $expected ) > 1 ) {
+            foreach ( $expected as $placeholder ) {
+                if ( ! preg_match( '/^%[1-9][0-9]*\$/', $placeholder ) ) {
+                    return false;
+                }
+            }
+        }
+        foreach ( $expected as $index => $placeholder ) {
+            if ( ! preg_match( '/[dsu]$/', $placeholder ) ) {
+                continue;
+            }
+            $remaining = $expected;
+            unset( $remaining[ $index ] );
+            $remaining = array_values( $remaining );
+            $sorted    = $actual;
+            sort( $remaining );
+            sort( $sorted );
+            if ( $remaining === $sorted ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Refuse to publish a package with absent or incomplete plural translations.
+     * Existing incomplete rows must be repaired separately, never overwritten as
+     * if they were newly untranslated human strings.
+     */
+    private function require_complete_plurals( object $project, object $translation_set ): void {
+        global $wpdb;
+
+        $locale = \GP_Locales::by_slug( (string) $translation_set->locale );
+        $count = $locale ? (int) $locale->nplurals : 0;
+        if ( $count < 1 || $count > 6 ) {
+            throw new \RuntimeException( 'Cannot verify plural forms for the requested locale.' );
+        }
+
+        $sql = $wpdb->prepare(
+            "SELECT COUNT(*) FROM {$wpdb->gp_originals} o
+             LEFT JOIN {$wpdb->gp_translations} t ON t.original_id = o.id
+                AND t.translation_set_id = %d AND t.status = 'current'
+             WHERE o.project_id = %d
+             AND o.status = '+active' AND o.plural IS NOT NULL AND o.plural <> ''
+             AND (t.id IS NULL OR " . self::missing_plural_forms_sql( $count ) . ')',
+            $translation_set->id,
+            $project->id
+        );
+        $incomplete = $wpdb->get_var( $sql );
+        if ( null === $incomplete || (int) $incomplete > 0 ) {
+            throw new \RuntimeException( sprintf(
+                '%s block package publication (%s affected); repair with `wp gratis-ai-server repair-plurals --project=%s --locale=%s`.',
+                self::INCOMPLETE_PLURALS_ERROR_PREFIX,
+                null === $incomplete ? 'unknown' : (string) (int) $incomplete,
+                (string) ( $project->path ?? $project->id ),
+                (string) $translation_set->locale
+            ) );
+        }
+    }
+
+    /**
+     * SQL condition matching a current row that lacks any required plural form.
+     *
+     * @param int $nplurals Locale form count (validated 1–6 by callers).
+     * @return string Condition over alias `t`.
+     */
+    private static function missing_plural_forms_sql( int $nplurals ): string {
+        $missing = [];
+        for ( $index = 0; $index < $nplurals; $index++ ) {
+            $field     = 't.translation_' . $index;
+            $missing[] = "({$field} IS NULL OR {$field} = '')";
+        }
+
+        return '(' . implode( ' OR ', $missing ) . ')';
+    }
+
+    /**
+     * List translation sets whose current plural rows lack required forms.
+     *
+     * AI rows (`user_id IS NULL`) are repairable by default. Imported or
+     * reviewed human rows (`user_id` set) are reported separately and only
+     * repaired with explicit opt-in.
+     *
+     * @param string $project_path Optional GlotPress project path filter.
+     * @param string $locale       Optional GlotPress locale slug filter.
+     * @return array<int,array<string,mixed>> One entry per affected set.
+     */
+    public function find_incomplete_plural_sets( string $project_path = '', string $locale = '' ): array {
+        global $wpdb;
+
+        $where  = [ '1=1' ];
+        $params = [];
+        if ( '' !== $project_path ) {
+            // Accept the full path (plugins/foo) or the bare slug (foo).
+            $where[]  = '(p.path = %s OR p.slug = %s)';
+            $params[] = $project_path;
+            $params[] = $project_path;
+        }
+        if ( '' !== $locale ) {
+            $where[]  = 'ts.locale = %s';
+            $params[] = $locale;
+        }
+
+        $sql = "SELECT ts.id, ts.locale, ts.slug, ts.project_id, p.path AS project_path
+            FROM {$wpdb->gp_translation_sets} ts
+            JOIN {$wpdb->gp_projects} p ON p.id = ts.project_id
+            WHERE " . implode( ' AND ', $where ) . "
+            AND EXISTS (
+                SELECT 1 FROM {$wpdb->gp_originals} o
+                WHERE o.project_id = ts.project_id AND o.status = '+active'
+                AND o.plural IS NOT NULL AND o.plural <> ''
+            )
+            ORDER BY p.path, ts.locale";
+        $sets = $wpdb->get_results( $params ? $wpdb->prepare( $sql, ...$params ) : $sql );
+
+        $affected = [];
+        foreach ( (array) $sets as $set ) {
+            $gp_locale = \GP_Locales::by_slug( (string) $set->locale );
+            $nplurals  = $gp_locale ? (int) $gp_locale->nplurals : 0;
+            if ( $nplurals < 1 || $nplurals > 6 ) {
+                continue;
+            }
+
+            $counts = $wpdb->get_row( $wpdb->prepare(
+                "SELECT SUM(t.user_id IS NULL) AS ai_rows, SUM(t.user_id IS NOT NULL) AS human_rows
+                 FROM {$wpdb->gp_translations} t
+                 JOIN {$wpdb->gp_originals} o ON o.id = t.original_id
+                 WHERE t.translation_set_id = %d AND t.status = 'current'
+                 AND o.project_id = %d AND o.status = '+active'
+                 AND o.plural IS NOT NULL AND o.plural <> ''
+                 AND " . self::missing_plural_forms_sql( $nplurals ),
+                $set->id,
+                $set->project_id
+            ) );
+
+            $ai_rows    = (int) ( $counts->ai_rows ?? 0 );
+            $human_rows = (int) ( $counts->human_rows ?? 0 );
+            if ( $ai_rows + $human_rows > 0 ) {
+                $affected[] = [
+                    'translation_set_id' => (int) $set->id,
+                    'project_id'         => (int) $set->project_id,
+                    'project'            => (string) $set->project_path,
+                    'locale'             => (string) $set->locale,
+                    'nplurals'           => $nplurals,
+                    'ai_rows'            => $ai_rows,
+                    'human_rows'         => $human_rows,
+                ];
+            }
+        }
+
+        return $affected;
+    }
+
+    /**
+     * Fetch the full incomplete rows for one set, for backup before repair.
+     *
+     * @param array<string,mixed> $set           Entry from find_incomplete_plural_sets().
+     * @param bool                $include_human Whether human rows are included.
+     * @param int                 $limit         Maximum rows.
+     * @return array<int,array<string,mixed>> Rows with original source fields.
+     */
+    public function get_incomplete_plural_rows( array $set, bool $include_human, int $limit ): array {
+        global $wpdb;
+
+        $author = $include_human ? '' : ' AND t.user_id IS NULL';
+        $rows   = $wpdb->get_results( $wpdb->prepare(
+            "SELECT t.*, o.singular AS original_singular, o.plural AS original_plural,
+                o.context AS original_context, o.comment AS original_comment
+             FROM {$wpdb->gp_translations} t
+             JOIN {$wpdb->gp_originals} o ON o.id = t.original_id
+             WHERE t.translation_set_id = %d AND t.status = 'current'
+             AND o.project_id = %d AND o.status = '+active'
+             AND o.plural IS NOT NULL AND o.plural <> ''
+             AND " . self::missing_plural_forms_sql( (int) $set['nplurals'] ) . "{$author}
+             ORDER BY t.id
+             LIMIT %d",
+            $set['translation_set_id'],
+            $set['project_id'],
+            max( 1, $limit )
+        ), ARRAY_A );
+
+        return is_array( $rows ) ? $rows : [];
+    }
+
+    /**
+     * Replace one incomplete plural row with a complete AI translation.
+     *
+     * The previous row is demoted to `old` (kept for audit/rollback), never
+     * deleted. A new `current` row with every locale form and AI provenance is
+     * created; on any failure the previous row is restored to `current`.
+     *
+     * @param array<string,mixed> $row Row from get_incomplete_plural_rows().
+     * @param array<string,mixed> $set Entry from find_incomplete_plural_sets().
+     * @return array<string,mixed>|\WP_Error Receipt or error.
+     */
+    public function repair_incomplete_plural_row( array $row, array $set ) {
+        if ( ! function_exists( 'gp_update_meta' ) ) {
+            return new \WP_Error( 'glotpress_unavailable', 'GlotPress meta API is unavailable.' );
+        }
+
+        $translator = $this->get_active_translator();
+        if ( ! $translator ) {
+            return new \WP_Error( 'translator_unavailable', $this->get_translator_unavailable_message() );
+        }
+
+        $locale = \GP_Locales::by_slug( (string) $set['locale'] );
+        if ( ! $locale ) {
+            return new \WP_Error( 'locale_unavailable', 'The locale is not available in GlotPress.' );
+        }
+
+        $original = (object) [
+            'id'       => (int) $row['original_id'],
+            'singular' => (string) $row['original_singular'],
+            'plural'   => (string) $row['original_plural'],
+            'context'  => (string) ( $row['original_context'] ?? '' ),
+            'comment'  => (string) ( $row['original_comment'] ?? '' ),
+        ];
+
+        $translated = $this->translate_originals( $translator, [ $original ], $locale, (int) $set['project_id'] );
+        if ( is_wp_error( $translated ) ) {
+            return $translated;
+        }
+        $forms = $translated[0] ?? null;
+        if ( ! is_array( $forms ) || count( $forms ) !== (int) $set['nplurals'] ) {
+            return new \WP_Error( 'invalid_plural_forms', 'The provider returned an incomplete plural translation.' );
+        }
+
+        $previous = \GP::$translation->get( (int) $row['id'] );
+        if ( ! $previous || 'current' !== $previous->status ) {
+            return new \WP_Error( 'row_changed', 'The row is no longer the current translation; skipped.' );
+        }
+        if ( ! $previous->save( [ 'status' => 'old' ] ) ) {
+            return new \WP_Error( 'demote_failed', 'Could not demote the incomplete row.' );
+        }
+
+        $data = [
+            'original_id'        => (int) $row['original_id'],
+            'translation_set_id' => (int) $set['translation_set_id'],
+            'status'             => 'current',
+        ];
+        foreach ( array_values( $forms ) as $form_index => $form ) {
+            $data[ 'translation_' . $form_index ] = $form;
+        }
+
+        $replacement = \GP::$translation->create( $data );
+        if ( ! is_object( $replacement ) ) {
+            $previous->save( [ 'status' => 'current' ] );
+            return new \WP_Error( 'create_failed', 'Could not create the repaired row; previous row restored.' );
+        }
+        if ( false === gp_update_meta( $replacement->id, self::AI_TRANSLATION_SOURCE_META_KEY, self::AI_TRANSLATION_SOURCE, 'translation' ) ) {
+            $replacement->delete();
+            $previous->save( [ 'status' => 'current' ] );
+            return new \WP_Error( 'provenance_failed', 'Could not record AI provenance; previous row restored.' );
+        }
+
+        return [
+            'project'            => (string) $set['project'],
+            'locale'             => (string) $set['locale'],
+            'translation_set_id' => (int) $set['translation_set_id'],
+            'original_id'        => (int) $row['original_id'],
+            'previous_id'        => (int) $row['id'],
+            'replacement_id'     => (int) $replacement->id,
+        ];
+    }
+
+    /**
      * Get untranslated originals.
      *
      * @since 1.0.0
      * @param object $project                       GlotPress project.
      * @param object $translation_set               Translation set.
-     * @param bool   $preserve_any_existing         Whether any non-empty status blocks AI.
+     * @param bool   $preserve_any_existing         Preserve singular suggestions; plurals require complete current coverage.
      * @param bool   $exclude_plural_originals      Whether plural originals are unsafe for this provider.
      * @return array Array of originals.
      */
@@ -2327,12 +3279,22 @@ class Translation_Generator {
         global $wpdb;
 
         $translation_status_condition = $preserve_any_existing ? '' : " AND t.status = 'current'";
+        $locale = \GP_Locales::by_slug( $translation_set->locale );
+        if ( ! $locale || $locale->nplurals < 1 || $locale->nplurals > 6 ) {
+            throw new \RuntimeException( 'Cannot determine required plural forms for gap selection.' );
+        }
+        $complete = [];
+        for ( $i = 0; $i < (int) $locale->nplurals; $i++ ) {
+            $complete[] = "t.translation_{$i} IS NOT NULL AND TRIM(t.translation_{$i}) <> ''";
+        }
+        // Suggestions and incomplete current rows cannot satisfy a plural original.
+        $coverage = "AND (((o.plural IS NULL OR o.plural = ''){$translation_status_condition}) OR (o.plural IS NOT NULL AND o.plural <> '' AND t.status = 'current' AND " . implode( ' AND ', $complete ) . '))';
         $plural_condition             = $exclude_plural_originals ? " AND ( o.plural IS NULL OR o.plural = '' )" : '';
 
         $sql = $wpdb->prepare(
             "SELECT o.* FROM {$wpdb->gp_originals} o
             LEFT JOIN {$wpdb->gp_translations} t
-                ON o.id = t.original_id AND t.translation_set_id = %d{$translation_status_condition}
+                ON o.id = t.original_id AND t.translation_set_id = %d {$coverage}
             WHERE o.project_id = %d
                 AND o.status = '+active'
                 {$plural_condition}
@@ -2375,7 +3337,7 @@ class Translation_Generator {
      * @since 1.0.0
      * @param object $translation_set    Translation set.
      * @param array  $originals          Original strings.
-     * @param array  $translations       Translated strings keyed by original ID.
+     * @param array  $translations       Positional translations aligned with originals.
      * @param bool   $preserve_existing  Whether existing translations must not change.
      * @param bool   $mark_ai_generated  Whether new values require core AI provenance.
      * @return bool Whether all translations were written safely.
@@ -2404,26 +3366,54 @@ class Translation_Generator {
             $translation_data = [
                 'original_id'        => $original->id,
                 'translation_set_id' => $translation_set->id,
-                'translation_0'      => $translated_text,
                 'status'             => 'current',
             ];
+            $forms = is_array( $translated_text ) ? $translated_text : [ $translated_text ];
+            foreach ( $forms as $form_index => $form ) {
+                $translation_data[ 'translation_' . $form_index ] = $form;
+            }
 
             $existing_args = [
                 'original_id'        => $original->id,
                 'translation_set_id' => $translation_set->id,
             ];
-            if ( ! $preserve_existing ) {
+            if ( ! $preserve_existing || ! empty( $original->plural ) ) {
                 $existing_args['status'] = 'current';
             }
 
             $existing = \GP::$translation->find_one( $existing_args );
 
-            if ( $existing ) {
+            if ( $existing && ( empty( $original->plural ) || Human_Translations::complete( Human_Translations::fields( $existing ), Human_Translations::count( $original, $translation_set ) ) ) ) {
                 continue;
             }
 
+            $human = [];
+            $ai = [];
+            if ( ! empty( $original->plural ) ) {
+                $human = Human_Translations::human_forms( $original, $translation_set );
+                $locale = \GP_Locales::by_slug( $translation_set->locale );
+                $count = Human_Translations::count( $original, $translation_set );
+                $merged = [];
+                for ( $i = 0; $i < $count; $i++ ) {
+                    $field = 'translation_' . $i;
+                    $merged[] = $human[ $field ] ?? ( $forms[ $i ] ?? '' );
+                    $translation_data[ $field ] = $merged[ $i ];
+                    if ( ! isset( $human[ $field ] ) ) {
+                        $ai[] = $i;
+                    }
+                }
+                if ( is_wp_error( $this->validate_plural_forms( $merged, $original, $locale, $count ) ) ) {
+                    return false;
+                }
+            }
+            if ( $existing && ! $existing->save( [ 'status' => 'old' ] ) ) {
+                return false;
+            }
             $translation = \GP::$translation->create( $translation_data );
             if ( ! is_object( $translation ) ) {
+                if ( $existing ) {
+                    $existing->save( [ 'status' => 'current' ] );
+                }
                 return false;
             }
 
@@ -2434,9 +3424,19 @@ class Translation_Generator {
                 'translation'
             ) ) {
                 $translation->delete();
-
+                if ( $existing ) {
+                    $existing->save( [ 'status' => 'current' ] );
+                }
                 return false;
             }
+            if ( ! empty( $original->plural ) && ! Human_Translations::record( $translation, $human, $ai ) ) {
+                $translation->delete();
+                if ( $existing ) {
+                    $existing->save( [ 'status' => 'current' ] );
+                }
+                return false;
+            }
+            gp_clean_translation_set_cache( (int) $translation_set->id );
         }
 
         return true;
