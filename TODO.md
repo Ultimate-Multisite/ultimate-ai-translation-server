@@ -79,6 +79,7 @@ Format: `- [ ] tNNN Description @owner #tag ~estimate risk:level logged:date`
 -->
 
 ## Done
+<!-- todo-archive: high-water=t4; older done/declined entries are in todo/done/YYYY-MM.md (GH#41532) -->
 
 <!--TOON:done[0]{id,desc,owner,tags,est,actual,logged,started,completed,status}:
 -->
@@ -102,4 +103,3 @@ Format: `- [ ] tNNN Description @owner #tag ~estimate risk:level logged:date`
 0,0,0,0,0,0,0,,
 -->
 
-- [x] t4 Add WordPress core targets and merged core language packs #auto-dispatch #enhancement ref:GH#24 pr:#25 completed:2026-09-13
